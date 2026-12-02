@@ -23,7 +23,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"sync"
 	"time"
 
@@ -469,9 +471,9 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 			nconn = tlsconn
 			// If the original connection is a traffic shaped connection, wrap the tls
 			// connection inside a traffic shaped connection too.
-			// if ptsconn, ok := conn.(*trafficshape.Conn); ok {
-			// 	nconn = ptsconn.Listener.GetTrafficShapedConn(tlsconn)
-			// }
+			if ptsconn, ok := conn.(*trafficshape.Conn); ok {
+				nconn = ptsconn.Listener.GetTrafficShapedConn(tlsconn)
+			}
 			brw.Writer.Reset(nconn)
 			brw.Reader.Reset(nconn)
 			return p.handle(ctx, nconn, brw)
@@ -571,15 +573,12 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 	link(req, ctx)
 	defer unlink(req)
 
-	// if tsconn, ok := conn.(*trafficshape.Conn); ok {
-	// 	wrconn := tsconn.GetWrappedConn()
-	// 	if sconn, ok := wrconn.(*tls.Conn); ok {
-	// 		session.MarkSecure()
-
-	// 		cs := sconn.ConnectionState()
-	// 		req.TLS = &cs
-	// 	}
-	// }
+	if tsconn, ok := conn.(*trafficshape.Conn); ok {
+		if sconn, ok := tsconn.GetWrappedConn().(*tls.Conn); ok {
+			cs := sconn.ConnectionState()
+			req.TLS = &cs
+		}
+	}
 
 	if tconn, ok := conn.(*tls.Conn); ok {
 		// session.MarkSecure()
@@ -661,44 +660,44 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 		closing = errClose
 	}
 
-	// // check if conn is a traffic shaped connection.
-	// if ptsconn, ok := conn.(*trafficshape.Conn); ok {
-	// 	ptsconn.Context = &trafficshape.Context{}
-	// 	// Check if the request URL matches any URLRegex in Shapes. If so, set the connections's Context
-	// 	// with the required information, so that the Write() method of the Conn has access to it.
-	// 	for urlregex, buckets := range ptsconn.LocalBuckets {
-	// 		if match, _ := regexp.MatchString(urlregex, req.URL.String()); match {
-	// 			if rangeStart := proxyutil.GetRangeStart(res); rangeStart > -1 {
-	// 				dump, err := httputil.DumpResponse(res, false)
-	// 				if err != nil {
-	// 					return err
-	// 				}
-	// 				ptsconn.Context = &trafficshape.Context{
-	// 					Shaping:            true,
-	// 					Buckets:            buckets,
-	// 					GlobalBucket:       ptsconn.GlobalBuckets[urlregex],
-	// 					URLRegex:           urlregex,
-	// 					RangeStart:         rangeStart,
-	// 					ByteOffset:         rangeStart,
-	// 					HeaderLen:          int64(len(dump)),
-	// 					HeaderBytesWritten: 0,
-	// 				}
-	// 				// Get the next action to perform, if there.
-	// 				ptsconn.Context.NextActionInfo = ptsconn.GetNextActionFromByte(rangeStart)
-	// 				// Check if response lies in a throttled byte range.
-	// 				ptsconn.Context.ThrottleContext = ptsconn.GetCurrentThrottle(rangeStart)
-	// 				if ptsconn.Context.ThrottleContext.ThrottleNow {
-	// 					ptsconn.Context.Buckets.WriteBucket.SetCapacity(
-	// 						ptsconn.Context.ThrottleContext.Bandwidth)
-	// 				}
-	// 				gologger.Print().Msgf(
-	// 					"trafficshape: Request %s with Range Start: %d matches a Shaping request %s. Enforcing Traffic shaping.",
-	// 					req.URL, rangeStart, urlregex)
-	// 			}
-	// 			break
-	// 		}
-	// 	}
-	// }
+	// check if conn is a traffic shaped connection.
+	if ptsconn, ok := conn.(*trafficshape.Conn); ok {
+		ptsconn.Context = &trafficshape.Context{}
+		// Check if the request URL matches any URLRegex in Shapes. If so, set the connections's Context
+		// with the required information, so that the Write() method of the Conn has access to it.
+		for urlregex, buckets := range ptsconn.LocalBuckets {
+			if match, _ := regexp.MatchString(urlregex, req.URL.String()); match {
+				if rangeStart := proxyutil.GetRangeStart(res); rangeStart > -1 {
+					dump, err := httputil.DumpResponse(res, false)
+					if err != nil {
+						return err
+					}
+					ptsconn.Context = &trafficshape.Context{
+						Shaping:            true,
+						Buckets:            buckets,
+						GlobalBucket:       ptsconn.GlobalBuckets[urlregex],
+						URLRegex:           urlregex,
+						RangeStart:         rangeStart,
+						ByteOffset:         rangeStart,
+						HeaderLen:          int64(len(dump)),
+						HeaderBytesWritten: 0,
+					}
+					// Get the next action to perform, if there.
+					ptsconn.Context.NextActionInfo = ptsconn.GetNextActionFromByte(rangeStart)
+					// Check if response lies in a throttled byte range.
+					ptsconn.Context.ThrottleContext = ptsconn.GetCurrentThrottle(rangeStart)
+					if ptsconn.Context.ThrottleContext.ThrottleNow {
+						ptsconn.Context.Buckets.WriteBucket.SetCapacity(
+							ptsconn.Context.ThrottleContext.Bandwidth)
+					}
+					log.Infof(
+						"trafficshape: Request %s with Range Start: %d matches a Shaping request %s. Enforcing Traffic shaping.",
+						req.URL, rangeStart, urlregex)
+				}
+				break
+			}
+		}
+	}
 
 	// if original response was a chunked encoding preserve it
 	if wasChunked {

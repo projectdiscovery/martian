@@ -67,7 +67,8 @@ func TestListenerRead(t *testing.T) {
 		// Dial the local listener.
 		c, err := net.Dial("tcp", tsl.Addr().String())
 		if err != nil {
-			t.Fatalf("net.Dial(): got %v, want no error", err)
+			t.Errorf("net.Dial(): got %v, want no error", err)
+			return
 		}
 		defer c.Close()
 
@@ -148,7 +149,8 @@ func TestListenerWrite(t *testing.T) {
 		// Dial the local listener.
 		c, err := net.Dial("tcp", tsl.Addr().String())
 		if err != nil {
-			t.Fatalf("net.Dial(): got %v, want no error", err)
+			t.Errorf("net.Dial(): got %v, want no error", err)
+			return
 		}
 		defer c.Close()
 
@@ -158,7 +160,8 @@ func TestListenerWrite(t *testing.T) {
 
 		got, err := io.ReadAll(c)
 		if err != nil {
-			t.Fatalf("c.Read(): got %v, want no error", err)
+			t.Errorf("c.Read(): got %v, want no error", err)
+			return
 		}
 		if !bytes.Equal(got, want) {
 			t.Errorf("c.Read(): got %q, want %q", got, want)
@@ -233,7 +236,8 @@ func TestListenerWriteTo(t *testing.T) {
 		// Dial the local listener.
 		c, err := net.Dial("tcp", tsl.Addr().String())
 		if err != nil {
-			t.Fatalf("net.Dial(): got %v, want no error", err)
+			t.Errorf("net.Dial(): got %v, want no error", err)
+			return
 		}
 		defer c.Close()
 
@@ -324,7 +328,8 @@ func TestListenerReadFrom(t *testing.T) {
 		// Dial the local listener.
 		c, err := net.Dial("tcp", tsl.Addr().String())
 		if err != nil {
-			t.Fatalf("net.Dial(): got %v, want no error", err)
+			t.Errorf("net.Dial(): got %v, want no error", err)
+			return
 		}
 		defer c.Close()
 
@@ -334,7 +339,8 @@ func TestListenerReadFrom(t *testing.T) {
 
 		got, err := io.ReadAll(c)
 		if err != nil {
-			t.Fatalf("c.Read(): got %v, want no error", err)
+			t.Errorf("c.Read(): got %v, want no error", err)
+			return
 		}
 		if !bytes.Equal(got, want) {
 			t.Errorf("c.Read(): got %q, want %q", got, want)
