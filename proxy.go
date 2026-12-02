@@ -531,18 +531,24 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 	cbr := bufio.NewReader(cconn)
 	defer cbw.Flush()
 
-	copySync := func(w io.Writer, r io.Reader, donec chan<- bool, hostname string) {
+	// When one side stops sending, pass the EOF on to the other side. Without
+	// it a peer that waits for EOF before closing keeps both copies blocked.
+	copySync := func(w *bufio.Writer, r io.Reader, dst net.Conn, donec chan<- bool, hostname string) {
 		if _, err := io.Copy(w, r); err != nil && err != io.EOF {
 			log.Debugf("martian: failed to copy CONNECT tunnel for %v: %v", hostname, err)
 		}
+		if err := w.Flush(); err != nil {
+			log.Debugf("martian: failed to flush CONNECT tunnel for %v: %v", hostname, err)
+		}
+		closeWrite(dst)
 
 		log.Debugf("martian: CONNECT tunnel finished copying")
 		donec <- true
 	}
 
 	donec := make(chan bool, 2)
-	go copySync(cbw, brw, donec, req.Host)
-	go copySync(brw, cbr, donec, req.Host)
+	go copySync(cbw, brw, cconn, donec, req.Host)
+	go copySync(brw.Writer, cbr, conn, donec, req.Host)
 
 	log.Debugf("martian: established CONNECT tunnel, proxying traffic")
 	<-donec
@@ -550,6 +556,15 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 	log.Debugf("martian: closed CONNECT tunnel")
 
 	return errClose
+}
+
+// closeWrite half-closes c when it supports it, and fully closes it otherwise.
+func closeWrite(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		return
+	}
+	_ = c.Close()
 }
 
 func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error {
