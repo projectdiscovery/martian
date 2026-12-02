@@ -88,6 +88,10 @@ type Miscellaneous struct {
 	IgnoreWebSocketError bool
 	// Ignore client closed connections
 	IgnoreClientClosedConnection bool
+	// Forward chunked response bodies as they arrive instead of buffering
+	// them first. Needed for streaming responses such as server-sent events;
+	// response modifiers then see a body that is still being received.
+	StreamChunkedResponses bool
 }
 
 // Proxy is an HTTP proxy with support for TLS MITM and customizable behavior.
@@ -629,7 +633,8 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 
 	// Note: documentation on handling chunked encoding is at Notes.md
 	wasChunked := false
-	if chunked(res.TransferEncoding) {
+	streaming := p.Miscellaneous.StreamChunkedResponses && chunked(res.TransferEncoding)
+	if chunked(res.TransferEncoding) && !streaming {
 		bin, err := io.ReadAll(res.Body)
 		if err != nil && err != io.EOF {
 			log.Errorf("martian: failed to read chunked response got %v", err)
@@ -710,7 +715,11 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 	if res.Request.Method == http.MethodConnect {
 		res.ContentLength = -1
 	}
-	err = res.Write(brw)
+	if streaming {
+		err = res.Write(flushWriter{brw.Writer})
+	} else {
+		err = res.Write(brw)
+	}
 	if err != nil {
 		log.Errorf("martian: got error while writing response back to client: %v", err)
 		if _, ok := err.(*trafficshape.ErrForceClose); ok {
@@ -729,6 +738,18 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 		}
 	}
 	return closing
+}
+
+// flushWriter flushes after every write so each chunk reaches the client
+// as soon as it is received.
+type flushWriter struct{ w *bufio.Writer }
+
+func (f flushWriter) Write(b []byte) (int, error) {
+	n, err := f.w.Write(b)
+	if err != nil {
+		return n, err
+	}
+	return n, f.w.Flush()
 }
 
 // Checks whether chunked is part of the encodings stack. (taken from std lib)
