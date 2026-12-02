@@ -267,18 +267,22 @@ func (p *Proxy) Serve(l net.Listener) error {
 			}
 		}
 
-		// clients create new connection to proxy server
-		// everytime request is sent to different connection
+		// Add under connsMu so it cannot race with Close's Wait, and stop
+		// tracking new connections once Close has started.
+		p.connsMu.Lock()
+		if p.Closing() {
+			p.connsMu.Unlock()
+			_ = conn.Close()
+			continue
+		}
 		p.conns.Add(1)
+		p.connsMu.Unlock()
 
 		go p.handleLoop(conn)
 	}
 }
 
 func (p *Proxy) handleLoop(conn net.Conn) {
-	// p.connsMu.Lock()
-	// p.conns.Add(1)
-	// p.connsMu.Unlock()
 	defer p.conns.Done()
 	defer conn.Close()
 	if p.Closing() {
