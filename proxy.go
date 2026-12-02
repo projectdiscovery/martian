@@ -756,36 +756,71 @@ func (p *Proxy) roundTrip(ctx *Context, req *http.Request) (*http.Response, erro
 }
 
 func (p *Proxy) connect(req *http.Request) (*http.Response, net.Conn, error) {
-	var (
-		conn net.Conn
-		err  error
-	)
-
-	if p.proxyURL != nil {
-		log.Debugf("martian: CONNECT with downstream proxy: %s", p.proxyURL.Host)
-
-		log.Debugf("martian: CONNECT with downstream proxy: %s", p.proxyURL.Host)
-
-		var dialer proxy.Dialer
-		dialer, err = proxy.FromURL(
-			p.proxyURL, &net.Dialer{
-				Timeout:   3 * time.Second,
-				KeepAlive: 3 * time.Second,
-			},
-		)
+	if p.proxyURL == nil {
+		log.Debugf("martian: CONNECT to host directly: %s", req.URL.Host)
+		conn, err := p.dialContext(req.Context(), "tcp", req.URL.Host)
 		if err != nil {
 			return nil, nil, err
 		}
-
-		conn, err = dialer.Dial("tcp", req.URL.Host)
-	} else {
-		log.Debugf("martian: CONNECT to host directly: %s", req.URL.Host)
-		conn, err = p.dialContext(req.Context(), "tcp", req.URL.Host)
+		return proxyutil.NewResponse(http.StatusOK, nil, req), conn, nil
 	}
 
+	log.Debugf("martian: CONNECT with downstream proxy: %s", p.proxyURL.Host)
+	switch p.proxyURL.Scheme {
+	case "socks5", "socks5h":
+		dialer, err := proxy.FromURL(p.proxyURL, contextDialer(p.dialContext))
+		if err != nil {
+			return nil, nil, err
+		}
+		conn, err := dialer.Dial("tcp", req.URL.Host)
+		if err != nil {
+			return nil, nil, err
+		}
+		return proxyutil.NewResponse(http.StatusOK, nil, req), conn, nil
+	default:
+		return p.connectViaHTTPProxy(req)
+	}
+}
+
+// connectViaHTTPProxy forwards the CONNECT to an HTTP downstream proxy and
+// returns its response, so the client sees the downstream proxy's verdict.
+func (p *Proxy) connectViaHTTPProxy(req *http.Request) (*http.Response, net.Conn, error) {
+	conn, err := p.dialContext(req.Context(), "tcp", p.proxyURL.Host)
 	if err != nil {
 		return nil, nil, err
 	}
+	creq := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Opaque: req.URL.Host},
+		Host:   req.URL.Host,
+		Header: make(http.Header),
+	}
+	if u := p.proxyURL.User; u != nil {
+		password, _ := u.Password()
+		creq.SetBasicAuth(u.Username(), password)
+		creq.Header.Set("Proxy-Authorization", creq.Header.Get("Authorization"))
+		creq.Header.Del("Authorization")
+	}
+	if err := creq.Write(conn); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	res, err := http.ReadResponse(bufio.NewReader(conn), creq)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	return res, conn, nil
+}
 
-	return proxyutil.NewResponse(http.StatusOK, nil, req), conn, nil
+// contextDialer adapts a DialFunc to the proxy.Dialer interfaces so SOCKS
+// tunnels use the same dialer as direct connections.
+type contextDialer DialFunc
+
+func (d contextDialer) Dial(network, addr string) (net.Conn, error) {
+	return d(context.Background(), network, addr)
+}
+
+func (d contextDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d(ctx, network, addr)
 }
