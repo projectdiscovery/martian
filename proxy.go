@@ -474,7 +474,16 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 			// }
 			brw.Writer.Reset(nconn)
 			brw.Reader.Reset(nconn)
-			return p.handle(ctx, nconn, brw)
+			// Keep reading requests from the TLS connection; the caller's loop
+			// only knows the original connection.
+			for {
+				if err := nconn.SetDeadline(time.Now().Add(p.timeout)); err != nil {
+					log.Debugf("%s\n", err)
+				}
+				if err := p.handle(ctx, nconn, brw); isCloseable(err) {
+					return err
+				}
+			}
 		}
 
 		// Prepend the previously read data to be read again by http.ReadRequest.
