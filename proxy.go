@@ -184,10 +184,14 @@ func (p *Proxy) Close() {
 
 	close(p.closing)
 
-	log.Infof("martian: waiting for connections to close")
+	// Let any admission already holding connsMu finish; later ones see
+	// Closing and close their connection. Wait without holding the lock so
+	// Serve can keep rejecting late connections while requests drain.
 	p.connsMu.Lock()
-	p.conns.Wait()
 	p.connsMu.Unlock()
+
+	log.Infof("martian: waiting for connections to close")
+	p.conns.Wait()
 	log.Infof("martian: all connections closed")
 }
 
