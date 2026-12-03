@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -510,6 +511,17 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 	defer res.Body.Close()
 	defer cconn.Close()
 
+	tunnel := res.StatusCode/100 == 2
+	if tunnel {
+		// A 2xx CONNECT response has no body; everything after the
+		// headers belongs to the tunnel.
+		res.Body = http.NoBody
+		res.ContentLength = 0
+		res.TransferEncoding = nil
+		res.Header.Del("Content-Length")
+		res.Header.Del("Transfer-Encoding")
+	}
+
 	if err := p.resmod.ModifyResponse(res); err != nil {
 		log.Debugf("martian: error modifying CONNECT response: %v", err)
 		proxyutil.Warning(res.Header, err)
@@ -526,10 +538,12 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 	if err := brw.Flush(); err != nil {
 		log.Debugf("martian: got error while flushing response back to client: %v", err)
 	}
+	if !tunnel {
+		log.Debugf("martian: downstream proxy refused CONNECT: %s", res.Status)
+		return errClose
+	}
 
-	cbw := bufio.NewWriter(cconn)
 	cbr := bufio.NewReader(cconn)
-	defer cbw.Flush()
 
 	copySync := func(w io.Writer, r io.Reader, donec chan<- bool, hostname string) {
 		if _, err := io.Copy(w, r); err != nil && err != io.EOF {
@@ -541,7 +555,9 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 	}
 
 	donec := make(chan bool, 2)
-	go copySync(cbw, brw, donec, req.Host)
+	// Write to cconn directly: a bufio.Writer only flushes when full unless
+	// the conn implements io.ReaderFrom, which TLS conns do not.
+	go copySync(cconn, brw, donec, req.Host)
 	go copySync(brw, cbr, donec, req.Host)
 
 	log.Debugf("martian: established CONNECT tunnel, proxying traffic")
@@ -756,36 +772,95 @@ func (p *Proxy) roundTrip(ctx *Context, req *http.Request) (*http.Response, erro
 }
 
 func (p *Proxy) connect(req *http.Request) (*http.Response, net.Conn, error) {
-	var (
-		conn net.Conn
-		err  error
-	)
-
-	if p.proxyURL != nil {
-		log.Debugf("martian: CONNECT with downstream proxy: %s", p.proxyURL.Host)
-
-		log.Debugf("martian: CONNECT with downstream proxy: %s", p.proxyURL.Host)
-
-		var dialer proxy.Dialer
-		dialer, err = proxy.FromURL(
-			p.proxyURL, &net.Dialer{
-				Timeout:   3 * time.Second,
-				KeepAlive: 3 * time.Second,
-			},
-		)
+	if p.proxyURL == nil {
+		log.Debugf("martian: CONNECT to host directly: %s", req.URL.Host)
+		conn, err := p.dialContext(req.Context(), "tcp", req.URL.Host)
 		if err != nil {
 			return nil, nil, err
 		}
-
-		conn, err = dialer.Dial("tcp", req.URL.Host)
-	} else {
-		log.Debugf("martian: CONNECT to host directly: %s", req.URL.Host)
-		conn, err = p.dialContext(req.Context(), "tcp", req.URL.Host)
+		return proxyutil.NewResponse(http.StatusOK, nil, req), conn, nil
 	}
 
+	log.Debugf("martian: CONNECT with downstream proxy: %s", p.proxyURL.Host)
+	switch p.proxyURL.Scheme {
+	case "socks5", "socks5h":
+		dialer, err := proxy.FromURL(p.proxyURL, contextDialer(p.dialContext))
+		if err != nil {
+			return nil, nil, err
+		}
+		conn, err := dialer.Dial("tcp", req.URL.Host)
+		if err != nil {
+			return nil, nil, err
+		}
+		return proxyutil.NewResponse(http.StatusOK, nil, req), conn, nil
+	case "", "http", "https":
+		return p.connectViaHTTPProxy(req)
+	default:
+		return nil, nil, fmt.Errorf("unsupported downstream proxy scheme %q", p.proxyURL.Scheme)
+	}
+}
+
+// connectViaHTTPProxy forwards the CONNECT to an HTTP downstream proxy and
+// returns its response, so the client sees the downstream proxy's verdict.
+func (p *Proxy) connectViaHTTPProxy(req *http.Request) (*http.Response, net.Conn, error) {
+	conn, err := p.dialContext(req.Context(), "tcp", p.proxyURL.Host)
 	if err != nil {
 		return nil, nil, err
 	}
+	if p.proxyURL.Scheme == "https" {
+		var cfg *tls.Config
+		if tr, ok := p.roundTripper.(*http.Transport); ok {
+			cfg = tr.TLSClientConfig.Clone()
+		}
+		if cfg == nil {
+			cfg = &tls.Config{}
+		}
+		if cfg.ServerName == "" {
+			cfg.ServerName = p.proxyURL.Hostname()
+		}
+		tlsconn := tls.Client(conn, cfg)
+		if err := tlsconn.HandshakeContext(req.Context()); err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
+		conn = tlsconn
+	}
+	creq := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Opaque: req.URL.Host},
+		Host:   req.URL.Host,
+		Header: make(http.Header),
+	}
+	if u := p.proxyURL.User; u != nil {
+		password, _ := u.Password()
+		creq.SetBasicAuth(u.Username(), password)
+		creq.Header.Set("Proxy-Authorization", creq.Header.Get("Authorization"))
+		creq.Header.Del("Authorization")
+	}
+	if err := creq.Write(conn); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	br := bufio.NewReader(conn)
+	res, err := http.ReadResponse(br, creq)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	res.Request = req
+	// Tunnel bytes the downstream sent right after its response may already
+	// be buffered in br.
+	return res, &peekedConn{conn, br}, nil
+}
 
-	return proxyutil.NewResponse(http.StatusOK, nil, req), conn, nil
+// contextDialer adapts a DialFunc to the proxy.Dialer interfaces so SOCKS
+// tunnels use the same dialer as direct connections.
+type contextDialer DialFunc
+
+func (d contextDialer) Dial(network, addr string) (net.Conn, error) {
+	return d(context.Background(), network, addr)
+}
+
+func (d contextDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d(ctx, network, addr)
 }
