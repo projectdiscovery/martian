@@ -725,8 +725,9 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 		if _, ok := err.(*trafficshape.ErrForceClose); ok {
 			closing = errClose
 		}
-		// closes if upstream stop responding
-		if errors.Is(err, io.ErrUnexpectedEOF) {
+		// closes if upstream stop responding, or on any error mid-body while
+		// streaming since part of the response has already reached the client
+		if streaming || errors.Is(err, io.ErrUnexpectedEOF) {
 			closing = errClose
 		}
 	}

@@ -2,6 +2,8 @@ package martian
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -64,5 +66,47 @@ func TestStreamChunkedResponses(t *testing.T) {
 		}
 		_ = l.Close()
 		p.Close()
+	}
+}
+
+func TestStreamChunkedResponsesClosesOnBodyError(t *testing.T) {
+	ul, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ul.Close()
+	go func() {
+		c, err := ul.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = http.ReadRequest(bufio.NewReader(c))
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\nzz\r\n")
+		time.Sleep(5 * time.Second)
+	}()
+
+	p := NewProxy()
+	p.Miscellaneous.StreamChunkedResponses = true
+	p.SetRoundTripper(&http.Transport{})
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	defer l.Close()
+	go func() { _ = p.Serve(l) }()
+
+	conn, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "GET http://%s/ HTTP/1.1\r\nHost: %s\r\n\r\n", ul.Addr(), ul.Addr())
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, err = io.ReadAll(conn)
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatal("proxy kept the client connection open after an invalid upstream chunk")
 	}
 }
