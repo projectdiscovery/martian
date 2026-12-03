@@ -598,10 +598,11 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 	}
 
 	// Requests without a scheme arrive inside a CONNECT tunnel. Only those
-	// read from an intercepted TLS connection are HTTPS.
+	// read from an intercepted TLS connection are HTTPS. CONNECT itself keeps
+	// https, since its URL is handed to the HTTP/2 relay after TLS is set up.
 	if req.URL.Scheme == "" {
 		req.URL.Scheme = "http"
-		if req.TLS != nil {
+		if req.TLS != nil || req.Method == http.MethodConnect {
 			req.URL.Scheme = "https"
 		}
 	}
