@@ -399,15 +399,7 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 		return nil
 	}
 
-	shouldMitm := false
-	// check if proxy should setup mitm for this connection
-	if p.mitm != nil {
-		shouldMitm = true
-	}
-
-	if p.TLSPassthroughFunc != nil {
-		shouldMitm = !p.TLSPassthroughFunc(req)
-	}
+	shouldMitm := p.mitm != nil && (p.TLSPassthroughFunc == nil || !p.TLSPassthroughFunc(req))
 
 	// Setup Mitm Connection
 	if shouldMitm {
