@@ -18,6 +18,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -26,12 +27,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	mlog "github.com/projectdiscovery/martian/v3/log"
 	"github.com/projectdiscovery/martian/v3/mitm"
 )
+
+func TestLogLevelFlagDefault(t *testing.T) {
+	// Errors are logged unless -v=0 is passed explicitly.
+	if got, want := flag.Lookup("v").DefValue, strconv.Itoa(mlog.Error); got != want {
+		t.Errorf("-v default: got %s, want %s", got, want)
+	}
+}
 
 func waitForProxy(t *testing.T, c *http.Client, apiURL string) {
 	timeout := 5 * time.Second

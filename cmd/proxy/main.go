@@ -187,8 +187,9 @@
 //	  90's)
 //	-skip-tls-verify=false
 //	  skip TLS server verification; insecure and intended for testing only
-//	-v=0
-//	  log level for console logs; defaults to error only.
+//	-v=1
+//	  log level for console logs; defaults to error only (1). Use -v=0 to
+//	  silence martian logs, -v=2 for info and -v=3 for debug.
 package main
 
 import (
@@ -252,7 +253,7 @@ var (
 	trafficShaping = flag.Bool("traffic-shaping", false, "enable traffic shaping API")
 	skipTLSVerify  = flag.Bool("skip-tls-verify", false, "skip TLS server verification; insecure")
 	dsProxyURL     = flag.String("downstream-proxy-url", "", "URL of downstream proxy")
-	level          = flag.Int("v", 0, "log level")
+	level          = flag.Int("v", mlog.Error, "log level")
 )
 
 func main() {
