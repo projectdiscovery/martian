@@ -185,10 +185,14 @@ func (p *Proxy) Close() {
 
 	close(p.closing)
 
-	log.Infof("martian: waiting for connections to close")
+	// Let any admission already holding connsMu finish; later ones see
+	// Closing and close their connection. Wait without holding the lock so
+	// Serve can keep rejecting late connections while requests drain.
 	p.connsMu.Lock()
-	p.conns.Wait()
 	p.connsMu.Unlock()
+
+	log.Infof("martian: waiting for connections to close")
+	p.conns.Wait()
 	log.Infof("martian: all connections closed")
 }
 
@@ -268,18 +272,22 @@ func (p *Proxy) Serve(l net.Listener) error {
 			}
 		}
 
-		// clients create new connection to proxy server
-		// everytime request is sent to different connection
+		// Add under connsMu so it cannot race with Close's Wait, and stop
+		// tracking new connections once Close has started.
+		p.connsMu.Lock()
+		if p.Closing() {
+			p.connsMu.Unlock()
+			_ = conn.Close()
+			continue
+		}
 		p.conns.Add(1)
+		p.connsMu.Unlock()
 
 		go p.handleLoop(conn)
 	}
 }
 
 func (p *Proxy) handleLoop(conn net.Conn) {
-	// p.connsMu.Lock()
-	// p.conns.Add(1)
-	// p.connsMu.Unlock()
 	defer p.conns.Done()
 	defer conn.Close()
 	if p.Closing() {
