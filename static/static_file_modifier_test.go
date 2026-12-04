@@ -237,6 +237,35 @@ func TestStaticModifierOnRequest(t *testing.T) {
 	}
 }
 
+func TestStaticModifierPathTraversal(t *testing.T) {
+	tmpdir := t.TempDir()
+	root := filepath.Join(tmpdir, "public", "assets")
+	if err := os.MkdirAll(root, 0777); err != nil {
+		t.Fatalf("os.MkdirAll(): got %v, want no error", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpdir, "secret.txt"), []byte("test file"), 0777); err != nil {
+		t.Fatalf("os.WriteFile(): got %v, want no error", err)
+	}
+	mod := NewModifier(root)
+
+	for _, reqPath := range []string{"/..%5C..%5Csecret.txt", "/..%5C../secret.txt", "/../../secret.txt"} {
+		t.Run(reqPath, func(t *testing.T) {
+			req, err := http.NewRequest("GET", reqPath, nil)
+			if err != nil {
+				t.Fatalf("NewRequest(): got %v, want no error", err)
+			}
+			res := proxyutil.NewResponse(http.StatusOK, nil, req)
+			if err := mod.ModifyResponse(res); err != nil {
+				t.Fatalf("ModifyResponse(): got %v, want no error", err)
+			}
+			defer res.Body.Close()
+			if got, want := res.StatusCode, http.StatusNotFound; got != want {
+				t.Errorf("res.StatusCode: got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestRequestOverHTTPS(t *testing.T) {
 	tmpdir, err := os.MkdirTemp("", "test_static_modifier_on_request_")
 	if err != nil {

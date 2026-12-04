@@ -79,7 +79,8 @@ func (s *Modifier) ModifyRequest(req *http.Request) error {
 // and that does not exist locally, even if that file does exist in s.rootPath.
 func (s *Modifier) ModifyResponse(res *http.Response) error {
 	reqpth := path.Clean(res.Request.URL.Path)
-	fpth := filepath.Join(s.rootPath, reqpth)
+	sep := string(filepath.Separator)
+	fpth := filepath.Join(s.rootPath, filepath.Clean(sep+strings.TrimLeft(filepath.FromSlash(reqpth), sep)))
 
 	if _, ok := s.explicitPaths[reqpth]; ok {
 		fpth = filepath.Join(s.rootPath, s.explicitPaths[reqpth])
