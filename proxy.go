@@ -700,6 +700,9 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 		log.Debugf("martian: connection hijacked by response modifier")
 		return nil
 	}
+	if res.StatusCode == http.StatusSwitchingProtocols {
+		return relayUpgrade(res, conn, brw)
+	}
 
 	var closing error
 	if req.Close || res.Close || p.Closing() {
@@ -781,6 +784,39 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 		}
 	}
 	return closing
+}
+
+// relayUpgrade writes a 101 response and copies bytes both ways between the
+// client and the upgraded upstream connection until either side closes. It
+// uses res.Body as the upstream after response modifiers ran, so a modifier
+// can wrap it to observe the upgraded traffic.
+func relayUpgrade(res *http.Response, conn net.Conn, brw *bufio.ReadWriter) error {
+	upstream, ok := res.Body.(io.ReadWriteCloser)
+	if !ok {
+		return errors.New("martian: 101 response body is not writable")
+	}
+	res.Body = nil
+	res.ContentLength = 0
+	if err := res.Write(brw); err != nil {
+		return err
+	}
+	if err := brw.Flush(); err != nil {
+		return err
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(upstream, brw.Reader)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(conn, upstream)
+		done <- struct{}{}
+	}()
+	<-done
+	_ = upstream.Close()
+	_ = conn.Close()
+	<-done
+	return errClose
 }
 
 // flushWriter flushes after every write so each chunk reaches the client
