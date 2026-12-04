@@ -12,13 +12,15 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/martian/v3/mitm"
+	"golang.org/x/net/http/httpguts"
 )
 
 // upgradeEchoHandler answers an upgrade with 101 and then echoes every byte.
 func upgradeEchoHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Upgrade") != "websocket" {
-			http.Error(w, "upgrade header missing", http.StatusBadRequest)
+		// Real servers require both headers, as RFC 6455 section 4.2.1 does.
+		if r.Header.Get("Upgrade") != "websocket" || !httpguts.HeaderValuesContainsToken(r.Header["Connection"], "upgrade") {
+			http.Error(w, "not an upgrade request", http.StatusBadRequest)
 			return
 		}
 		conn, brw, err := w.(http.Hijacker).Hijack()
@@ -67,6 +69,7 @@ func startUpgradeProxy(t *testing.T, configure func(*Proxy)) string {
 	}
 	p := NewProxy()
 	t.Cleanup(p.Close)
+	p.Miscellaneous.SetH1ConnectionHeader = true
 	configure(p)
 	go func() { _ = p.Serve(l) }()
 	return l.Addr().String()
