@@ -85,9 +85,11 @@ func TestEcho(t *testing.T) {
 	// are observed as expected in processors.
 	var requests []*tspb.EchoRequest
 	var responses []*tspb.EchoResponse
+	var schemes []string
 	fixture, err := ht.New([]h2.StreamProcessorFactory{
 		mgrpc.AsStreamProcessorFactory(
-			func(_ *url.URL, server, client mgrpc.Processor) (mgrpc.Processor, mgrpc.Processor) {
+			func(u *url.URL, server, client mgrpc.Processor) (mgrpc.Processor, mgrpc.Processor) {
+				schemes = append(schemes, u.Scheme)
 				return &requestProcessor{server, &requests}, &responseProcessor{client, &responses}
 			}),
 	})
@@ -124,6 +126,16 @@ func TestEcho(t *testing.T) {
 	}
 	if got, want := responses[0].GetPayload(), req.GetPayload(); got != want {
 		t.Errorf("responses[0].GetPayload() = %s, want = %s", got, want)
+	}
+
+	// The tunnel is HTTPS, so processors must see an https URL.
+	if len(schemes) == 0 {
+		t.Fatal("stream processor factory was not called")
+	}
+	for _, s := range schemes {
+		if s != "https" {
+			t.Errorf("stream processor URL scheme = %q, want https", s)
+		}
 	}
 }
 

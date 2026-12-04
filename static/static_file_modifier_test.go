@@ -20,7 +20,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path"
+	"path/filepath"
 	"testing"
 
 	"github.com/projectdiscovery/martian/v3"
@@ -76,15 +76,15 @@ func TestFileExistsInBothExplictlyMappedPathAndInferredPath(t *testing.T) {
 		t.Fatalf("os.MkdirTemp(): got %v, want no error", err)
 	}
 
-	if err := os.MkdirAll(path.Join(tmpdir, "explicit/path"), 0777); err != nil {
+	if err := os.MkdirAll(filepath.Join(tmpdir, "explicit", "path"), 0777); err != nil {
 		t.Fatalf("os.Mkdir(): got %v, want no error", err)
 	}
 
-	if err := os.WriteFile(path.Join(tmpdir, "sfmtest.txt"), []byte("dont return"), 0777); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpdir, "sfmtest.txt"), []byte("dont return"), 0777); err != nil {
 		t.Fatalf("os.WriteFile(): got %v, want no error", err)
 	}
 
-	if err := os.WriteFile(path.Join(tmpdir, "explicit/path", "sfmtest.txt"), []byte("target"), 0777); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpdir, "explicit", "path", "sfmtest.txt"), []byte("target"), 0777); err != nil {
 		t.Fatalf("os.WriteFile(): got %v, want no error", err)
 	}
 
@@ -136,11 +136,11 @@ func TestStaticModifierExplicitPathMapping(t *testing.T) {
 		t.Fatalf("os.MkdirTemp(): got %v, want no error", err)
 	}
 
-	if err := os.MkdirAll(path.Join(tmpdir, "explicit/path"), 0777); err != nil {
+	if err := os.MkdirAll(filepath.Join(tmpdir, "explicit", "path"), 0777); err != nil {
 		t.Fatalf("os.Mkdir(): got %v, want no error", err)
 	}
 
-	if err := os.WriteFile(path.Join(tmpdir, "explicit/path", "sfmtest.txt"), []byte("test file"), 0777); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpdir, "explicit", "path", "sfmtest.txt"), []byte("test file"), 0777); err != nil {
 		t.Fatalf("os.WriteFile(): got %v, want no error", err)
 	}
 
@@ -192,7 +192,7 @@ func TestStaticModifierOnRequest(t *testing.T) {
 		t.Fatalf("os.MkdirTemp(): got %v, want no error", err)
 	}
 
-	if err := os.WriteFile(path.Join(tmpdir, "sfmtest.txt"), []byte("test file"), 0777); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpdir, "sfmtest.txt"), []byte("test file"), 0777); err != nil {
 		t.Fatalf("os.WriteFile(): got %v, want no error", err)
 	}
 
@@ -237,13 +237,42 @@ func TestStaticModifierOnRequest(t *testing.T) {
 	}
 }
 
+func TestStaticModifierPathTraversal(t *testing.T) {
+	tmpdir := t.TempDir()
+	root := filepath.Join(tmpdir, "public", "assets")
+	if err := os.MkdirAll(root, 0777); err != nil {
+		t.Fatalf("os.MkdirAll(): got %v, want no error", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpdir, "secret.txt"), []byte("test file"), 0777); err != nil {
+		t.Fatalf("os.WriteFile(): got %v, want no error", err)
+	}
+	mod := NewModifier(root)
+
+	for _, reqPath := range []string{"/..%5C..%5Csecret.txt", "/..%5C../secret.txt", "/../../secret.txt"} {
+		t.Run(reqPath, func(t *testing.T) {
+			req, err := http.NewRequest("GET", reqPath, nil)
+			if err != nil {
+				t.Fatalf("NewRequest(): got %v, want no error", err)
+			}
+			res := proxyutil.NewResponse(http.StatusOK, nil, req)
+			if err := mod.ModifyResponse(res); err != nil {
+				t.Fatalf("ModifyResponse(): got %v, want no error", err)
+			}
+			defer res.Body.Close()
+			if got, want := res.StatusCode, http.StatusNotFound; got != want {
+				t.Errorf("res.StatusCode: got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestRequestOverHTTPS(t *testing.T) {
 	tmpdir, err := os.MkdirTemp("", "test_static_modifier_on_request_")
 	if err != nil {
 		t.Fatalf("os.MkdirTemp(): got %v, want no error", err)
 	}
 
-	if err := os.WriteFile(path.Join(tmpdir, "sfmtest.txt"), []byte("test file"), 0777); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpdir, "sfmtest.txt"), []byte("test file"), 0777); err != nil {
 		t.Fatalf("os.WriteFile(): got %v, want no error", err)
 	}
 
@@ -297,17 +326,17 @@ func TestModifierFromJSON(t *testing.T) {
 		t.Fatalf("os.MkdirTemp(): got %v, want no error", err)
 	}
 
-	tmpdir2 := path.Join(tmpdir, "subdir")
+	tmpdir2 := filepath.Join(tmpdir, "subdir")
 	err = os.Mkdir(tmpdir2, 0777)
 	if err != nil {
 		t.Fatalf("os.MkdirTemp(): got %v, want no error", err)
 	}
 
-	if err := os.WriteFile(path.Join(tmpdir, "sfmtest.txt"), []byte("test file"), 0777); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpdir, "sfmtest.txt"), []byte("test file"), 0777); err != nil {
 		t.Fatalf("os.WriteFile(): got %v, want no error", err)
 	}
 
-	if err := os.WriteFile(path.Join(tmpdir2, "sfmtest.txt"), []byte("test file2"), 0777); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpdir2, "sfmtest.txt"), []byte("test file2"), 0777); err != nil {
 		t.Fatalf("os.WriteFile(): got %v, want no error", err)
 	}
 
@@ -421,7 +450,7 @@ func TestStaticModifierSingleRangeRequest(t *testing.T) {
 	}
 	mod := NewModifier(tmpdir)
 
-	if err := os.WriteFile(path.Join(tmpdir, "sfmtest.txt"), []byte("0123456789"), 0777); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpdir, "sfmtest.txt"), []byte("0123456789"), 0777); err != nil {
 		t.Fatalf("os.WriteFile(): got %v, want no error", err)
 	}
 

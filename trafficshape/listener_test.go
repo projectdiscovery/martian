@@ -67,7 +67,8 @@ func TestListenerRead(t *testing.T) {
 		// Dial the local listener.
 		c, err := net.Dial("tcp", tsl.Addr().String())
 		if err != nil {
-			t.Fatalf("net.Dial(): got %v, want no error", err)
+			t.Errorf("net.Dial(): got %v, want no error", err)
+			return
 		}
 		defer c.Close()
 
@@ -148,7 +149,8 @@ func TestListenerWrite(t *testing.T) {
 		// Dial the local listener.
 		c, err := net.Dial("tcp", tsl.Addr().String())
 		if err != nil {
-			t.Fatalf("net.Dial(): got %v, want no error", err)
+			t.Errorf("net.Dial(): got %v, want no error", err)
+			return
 		}
 		defer c.Close()
 
@@ -158,7 +160,8 @@ func TestListenerWrite(t *testing.T) {
 
 		got, err := io.ReadAll(c)
 		if err != nil {
-			t.Fatalf("c.Read(): got %v, want no error", err)
+			t.Errorf("c.Read(): got %v, want no error", err)
+			return
 		}
 		if !bytes.Equal(got, want) {
 			t.Errorf("c.Read(): got %q, want %q", got, want)
@@ -233,7 +236,8 @@ func TestListenerWriteTo(t *testing.T) {
 		// Dial the local listener.
 		c, err := net.Dial("tcp", tsl.Addr().String())
 		if err != nil {
-			t.Fatalf("net.Dial(): got %v, want no error", err)
+			t.Errorf("net.Dial(): got %v, want no error", err)
+			return
 		}
 		defer c.Close()
 
@@ -324,7 +328,8 @@ func TestListenerReadFrom(t *testing.T) {
 		// Dial the local listener.
 		c, err := net.Dial("tcp", tsl.Addr().String())
 		if err != nil {
-			t.Fatalf("net.Dial(): got %v, want no error", err)
+			t.Errorf("net.Dial(): got %v, want no error", err)
+			return
 		}
 		defer c.Close()
 
@@ -334,7 +339,8 @@ func TestListenerReadFrom(t *testing.T) {
 
 		got, err := io.ReadAll(c)
 		if err != nil {
-			t.Fatalf("c.Read(): got %v, want no error", err)
+			t.Errorf("c.Read(): got %v, want no error", err)
+			return
 		}
 		if !bytes.Equal(got, want) {
 			t.Errorf("c.Read(): got %q, want %q", got, want)
@@ -563,5 +569,26 @@ func TestActionsAfterUpdatingCounts(t *testing.T) {
 	actions[4].decrementCount()
 	if got, want := *tsconn.GetNextActionFromByte(1015), *nai[4]; got != want {
 		t.Errorf("NextActionInfo at %d got %+v, want %+v", 1015, got, want)
+	}
+}
+
+func TestCheckExistenceAndValidityAtSameInstant(t *testing.T) {
+	// On platforms with a coarse clock the shape can be modified and the
+	// connection established at the same reported instant.
+	now := time.Now()
+	c := &Conn{
+		Shapes: &urlShapes{
+			M:                map[string]*urlShape{"http://example/example": {Shape: &Shape{}}},
+			LastModifiedTime: now,
+		},
+		Established: now,
+	}
+	if !c.CheckExistenceAndValidity("http://example/example") {
+		t.Error("CheckExistenceAndValidity(): got false for a shape modified when the connection was established, want true")
+	}
+
+	c.Shapes.LastModifiedTime = now.Add(time.Millisecond)
+	if c.CheckExistenceAndValidity("http://example/example") {
+		t.Error("CheckExistenceAndValidity(): got true for a shape modified after the connection was established, want false")
 	}
 }

@@ -15,36 +15,48 @@
 package log
 
 import (
-	"bytes"
-	"os"
 	"strings"
 	"testing"
 
-	stdlog "log"
+	"github.com/projectdiscovery/gologger/formatter"
+	"github.com/projectdiscovery/gologger/levels"
 )
 
-func TestLog(t *testing.T) {
-	buf := new(bytes.Buffer)
+type captureWriter struct{ lines []string }
 
-	stdlog.SetOutput(buf)
-	defer stdlog.SetOutput(os.Stdout)
+func (w *captureWriter) Write(data []byte, _ levels.Level) {
+	w.lines = append(w.lines, string(data))
+}
 
-	// Reset log level after tests.
-	defer func(l int) { level = l }(level)
-	level = Debug
+func TestSetLevelFiltersOutput(t *testing.T) {
+	defer SetLevel(Error)
+	w := &captureWriter{}
+	GologgerInstance.SetWriter(w)
+	GologgerInstance.SetFormatter(formatter.NewCLI(true))
 
-	Infof("log: %s test", "info")
-	if got, want := buf.String(), "INFO: log: info test\n"; !strings.HasSuffix(got, want) {
-		t.Errorf("Infof(): got %q, want to contain %q", got, want)
+	tests := []struct {
+		level int
+		want  []string
+	}{
+		{Silent, nil},
+		{Error, []string{"error test"}},
+		{Info, []string{"info test", "error test"}},
+		{Debug, []string{"info test", "debug test", "error test"}},
 	}
-
-	Debugf("log: %s test", "debug")
-	if got, want := buf.String(), "DEBUG: log: debug test\n"; !strings.HasSuffix(got, want) {
-		t.Errorf("Debugf(): got %q, want to contain %q", got, want)
-	}
-
-	Errorf("log: %s test", "error")
-	if got, want := buf.String(), "ERROR: log: error test\n"; !strings.HasSuffix(got, want) {
-		t.Errorf("Errorf(): got %q, want to contain %q", got, want)
+	for _, tt := range tests {
+		w.lines = nil
+		SetLevel(tt.level)
+		Infof("info %s", "test")
+		Debugf("debug %s", "test")
+		Errorf("error %s", "test")
+		if len(w.lines) != len(tt.want) {
+			t.Errorf("level %d: got %q, want %q", tt.level, w.lines, tt.want)
+			continue
+		}
+		for i, want := range tt.want {
+			if !strings.Contains(w.lines[i], want) {
+				t.Errorf("level %d: line %d = %q, want %q", tt.level, i, w.lines[i], want)
+			}
+		}
 	}
 }

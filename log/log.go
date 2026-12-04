@@ -63,12 +63,20 @@ func SetLogger(l Logger) {
 }
 
 // SetLevel sets the global log level.
-// Deprecated : Use GologgerInstance to configure logger
 func SetLevel(l int) {
 	lock.Lock()
 	defer lock.Unlock()
 
 	level = l
+}
+
+// enabled reports whether messages at l are logged. martian filters here
+// instead of through gologger's max level, which is not safe to change
+// while other goroutines log.
+func enabled(l int) bool {
+	lock.Lock()
+	defer lock.Unlock()
+	return level >= l
 }
 
 // Infof logs an info message.
@@ -89,21 +97,21 @@ func Errorf(format string, args ...interface{}) {
 type logger struct{}
 
 func (l *logger) Infof(format string, args ...interface{}) {
-	if hideErr(format, args...) {
+	if !enabled(Info) || hideErr(format, args...) {
 		return
 	}
 	GologgerInstance.Info().Msgf(format, args...)
 }
 
 func (l *logger) Debugf(format string, args ...interface{}) {
-	if hideErr(format, args...) {
+	if !enabled(Debug) || hideErr(format, args...) {
 		return
 	}
 	GologgerInstance.Debug().Msgf(format, args...)
 }
 
 func (l *logger) Errorf(format string, args ...interface{}) {
-	if hideErr(format, args...) {
+	if !enabled(Error) || hideErr(format, args...) {
 		return
 	}
 	GologgerInstance.Error().Msgf(format, args...)
@@ -111,7 +119,7 @@ func (l *logger) Errorf(format string, args ...interface{}) {
 
 func init() {
 	GologgerInstance = &gologger.Logger{}
-	GologgerInstance.SetMaxLevel(levels.LevelInfo)
+	GologgerInstance.SetMaxLevel(levels.LevelDebug)
 	GologgerInstance.SetFormatter(formatter.NewCLI(false))
 	GologgerInstance.SetWriter(writer.NewCLI())
 }
@@ -122,14 +130,14 @@ func init() {
 // and if os waits too long to gracefully close it golang internal scheduler considers this as active connection as reuses it
 // for subsequent request . which in turn causes `broken pipe`=>write on closed connection and `connection reset by peer`=> read of closed connection
 // to avoid such cases it is good idea to set linger to x sec (we use 3 sec) . Linger tells os to only wait for 3 sec for ^ FIN-ACK packet
-// Note: we can't make it zero for proxy use cases since the original behaviour of os connections ^ was introduced so that data is successfully commited
+// Note: we can't make it zero for proxy use cases since the original behaviour of os connections ^ was introduced so that data is successfully committed
 // before it is sent . Since Both Client and Server in proxy are on same host 3 sec seems more than enough
 // Ref:
 // https://itnext.io/forcefully-close-tcp-connections-in-golang-e5f5b1b14ce6
 // https://gosamples.dev/broken-pipe/
 //
 // hideErr: hide error hides ^ errors since they don't have anything to do with http requests and are caused due to abrupt connection closures
-// hence we by default supress this errors
+// hence we by default suppress this errors
 func hideErr(format string, args ...any) bool {
 
 	value := fmt.Sprintf(format, args...)

@@ -20,10 +20,13 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"sync"
 	"time"
 
@@ -88,6 +91,10 @@ type Miscellaneous struct {
 	IgnoreWebSocketError bool
 	// Ignore client closed connections
 	IgnoreClientClosedConnection bool
+	// Forward chunked response bodies as they arrive instead of buffering
+	// them first. Needed for streaming responses such as server-sent events;
+	// response modifiers then see a body that is still being received.
+	StreamChunkedResponses bool
 }
 
 // Proxy is an HTTP proxy with support for TLS MITM and customizable behavior.
@@ -184,10 +191,14 @@ func (p *Proxy) Close() {
 
 	close(p.closing)
 
-	log.Infof("martian: waiting for connections to close")
+	// Let any admission already holding connsMu finish; later ones see
+	// Closing and close their connection. Wait without holding the lock so
+	// Serve can keep rejecting late connections while requests drain.
 	p.connsMu.Lock()
-	p.conns.Wait()
 	p.connsMu.Unlock()
+
+	log.Infof("martian: waiting for connections to close")
+	p.conns.Wait()
 	log.Infof("martian: all connections closed")
 }
 
@@ -267,18 +278,22 @@ func (p *Proxy) Serve(l net.Listener) error {
 			}
 		}
 
-		// clients create new connection to proxy server
-		// everytime request is sent to different connection
+		// Add under connsMu so it cannot race with Close's Wait, and stop
+		// tracking new connections once Close has started.
+		p.connsMu.Lock()
+		if p.Closing() {
+			p.connsMu.Unlock()
+			_ = conn.Close()
+			continue
+		}
 		p.conns.Add(1)
+		p.connsMu.Unlock()
 
 		go p.handleLoop(conn)
 	}
 }
 
 func (p *Proxy) handleLoop(conn net.Conn) {
-	// p.connsMu.Lock()
-	// p.conns.Add(1)
-	// p.connsMu.Unlock()
 	defer p.conns.Done()
 	defer conn.Close()
 	if p.Closing() {
@@ -398,15 +413,7 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 		return nil
 	}
 
-	shouldMitm := false
-	// check if proxy should setup mitm for this connection
-	if p.mitm != nil {
-		shouldMitm = true
-	}
-
-	if p.TLSPassthroughFunc != nil {
-		shouldMitm = !p.TLSPassthroughFunc(req)
-	}
+	shouldMitm := p.mitm != nil && (p.TLSPassthroughFunc == nil || !p.TLSPassthroughFunc(req))
 
 	// Setup Mitm Connection
 	if shouldMitm {
@@ -469,12 +476,21 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 			nconn = tlsconn
 			// If the original connection is a traffic shaped connection, wrap the tls
 			// connection inside a traffic shaped connection too.
-			// if ptsconn, ok := conn.(*trafficshape.Conn); ok {
-			// 	nconn = ptsconn.Listener.GetTrafficShapedConn(tlsconn)
-			// }
+			if ptsconn, ok := conn.(*trafficshape.Conn); ok {
+				nconn = ptsconn.Listener.GetTrafficShapedConn(tlsconn)
+			}
 			brw.Writer.Reset(nconn)
 			brw.Reader.Reset(nconn)
-			return p.handle(ctx, nconn, brw)
+			// Keep reading requests from the TLS connection; the caller's loop
+			// only knows the original connection.
+			for {
+				if err := nconn.SetDeadline(time.Now().Add(p.timeout)); err != nil {
+					log.Debugf("%s\n", err)
+				}
+				if err := p.handle(ctx, nconn, brw); isCloseable(err) {
+					return err
+				}
+			}
 		}
 
 		// Prepend the previously read data to be read again by http.ReadRequest.
@@ -510,6 +526,17 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 	defer res.Body.Close()
 	defer cconn.Close()
 
+	tunnel := res.StatusCode/100 == 2
+	if tunnel {
+		// A 2xx CONNECT response has no body; everything after the
+		// headers belongs to the tunnel.
+		res.Body = http.NoBody
+		res.ContentLength = 0
+		res.TransferEncoding = nil
+		res.Header.Del("Content-Length")
+		res.Header.Del("Transfer-Encoding")
+	}
+
 	if err := p.resmod.ModifyResponse(res); err != nil {
 		log.Debugf("martian: error modifying CONNECT response: %v", err)
 		proxyutil.Warning(res.Header, err)
@@ -526,10 +553,12 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 	if err := brw.Flush(); err != nil {
 		log.Debugf("martian: got error while flushing response back to client: %v", err)
 	}
+	if !tunnel {
+		log.Debugf("martian: downstream proxy refused CONNECT: %s", res.Status)
+		return errClose
+	}
 
-	cbw := bufio.NewWriter(cconn)
 	cbr := bufio.NewReader(cconn)
-	defer cbw.Flush()
 
 	copySync := func(w io.Writer, r io.Reader, donec chan<- bool, hostname string) {
 		if _, err := io.Copy(w, r); err != nil && err != io.EOF {
@@ -541,7 +570,9 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 	}
 
 	donec := make(chan bool, 2)
-	go copySync(cbw, brw, donec, req.Host)
+	// Write to cconn directly: a bufio.Writer only flushes when full unless
+	// the conn implements io.ReaderFrom, which TLS conns do not.
+	go copySync(cconn, brw, donec, req.Host)
 	go copySync(brw, cbr, donec, req.Host)
 
 	log.Debugf("martian: established CONNECT tunnel, proxying traffic")
@@ -571,15 +602,12 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 	link(req, ctx)
 	defer unlink(req)
 
-	// if tsconn, ok := conn.(*trafficshape.Conn); ok {
-	// 	wrconn := tsconn.GetWrappedConn()
-	// 	if sconn, ok := wrconn.(*tls.Conn); ok {
-	// 		session.MarkSecure()
-
-	// 		cs := sconn.ConnectionState()
-	// 		req.TLS = &cs
-	// 	}
-	// }
+	if tsconn, ok := conn.(*trafficshape.Conn); ok {
+		if sconn, ok := tsconn.GetWrappedConn().(*tls.Conn); ok {
+			cs := sconn.ConnectionState()
+			req.TLS = &cs
+		}
+	}
 
 	if tconn, ok := conn.(*tls.Conn); ok {
 		// session.MarkSecure()
@@ -588,9 +616,14 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 		req.TLS = &cs
 	}
 
+	// Requests without a scheme arrive inside a CONNECT tunnel. Only those
+	// read from an intercepted TLS connection are HTTPS. CONNECT itself keeps
+	// https, since its URL is handed to the HTTP/2 relay after TLS is set up.
 	if req.URL.Scheme == "" {
-		// upgrade to https by default
-		req.URL.Scheme = "https"
+		req.URL.Scheme = "http"
+		if req.TLS != nil || req.Method == http.MethodConnect {
+			req.URL.Scheme = "https"
+		}
 	}
 	// do not alter scheme
 	// req.URL.Scheme = "http"
@@ -629,7 +662,8 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 
 	// Note: documentation on handling chunked encoding is at Notes.md
 	wasChunked := false
-	if chunked(res.TransferEncoding) {
+	streaming := p.Miscellaneous.StreamChunkedResponses && chunked(res.TransferEncoding)
+	if chunked(res.TransferEncoding) && !streaming {
 		bin, err := io.ReadAll(res.Body)
 		if err != nil && err != io.EOF {
 			log.Errorf("martian: failed to read chunked response got %v", err)
@@ -664,44 +698,44 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 		closing = errClose
 	}
 
-	// // check if conn is a traffic shaped connection.
-	// if ptsconn, ok := conn.(*trafficshape.Conn); ok {
-	// 	ptsconn.Context = &trafficshape.Context{}
-	// 	// Check if the request URL matches any URLRegex in Shapes. If so, set the connections's Context
-	// 	// with the required information, so that the Write() method of the Conn has access to it.
-	// 	for urlregex, buckets := range ptsconn.LocalBuckets {
-	// 		if match, _ := regexp.MatchString(urlregex, req.URL.String()); match {
-	// 			if rangeStart := proxyutil.GetRangeStart(res); rangeStart > -1 {
-	// 				dump, err := httputil.DumpResponse(res, false)
-	// 				if err != nil {
-	// 					return err
-	// 				}
-	// 				ptsconn.Context = &trafficshape.Context{
-	// 					Shaping:            true,
-	// 					Buckets:            buckets,
-	// 					GlobalBucket:       ptsconn.GlobalBuckets[urlregex],
-	// 					URLRegex:           urlregex,
-	// 					RangeStart:         rangeStart,
-	// 					ByteOffset:         rangeStart,
-	// 					HeaderLen:          int64(len(dump)),
-	// 					HeaderBytesWritten: 0,
-	// 				}
-	// 				// Get the next action to perform, if there.
-	// 				ptsconn.Context.NextActionInfo = ptsconn.GetNextActionFromByte(rangeStart)
-	// 				// Check if response lies in a throttled byte range.
-	// 				ptsconn.Context.ThrottleContext = ptsconn.GetCurrentThrottle(rangeStart)
-	// 				if ptsconn.Context.ThrottleContext.ThrottleNow {
-	// 					ptsconn.Context.Buckets.WriteBucket.SetCapacity(
-	// 						ptsconn.Context.ThrottleContext.Bandwidth)
-	// 				}
-	// 				gologger.Print().Msgf(
-	// 					"trafficshape: Request %s with Range Start: %d matches a Shaping request %s. Enforcing Traffic shaping.",
-	// 					req.URL, rangeStart, urlregex)
-	// 			}
-	// 			break
-	// 		}
-	// 	}
-	// }
+	// check if conn is a traffic shaped connection.
+	if ptsconn, ok := conn.(*trafficshape.Conn); ok {
+		ptsconn.Context = &trafficshape.Context{}
+		// Check if the request URL matches any URLRegex in Shapes. If so, set the connections's Context
+		// with the required information, so that the Write() method of the Conn has access to it.
+		for urlregex, buckets := range ptsconn.LocalBuckets {
+			if match, _ := regexp.MatchString(urlregex, req.URL.String()); match {
+				if rangeStart := proxyutil.GetRangeStart(res); rangeStart > -1 {
+					dump, err := httputil.DumpResponse(res, false)
+					if err != nil {
+						return err
+					}
+					ptsconn.Context = &trafficshape.Context{
+						Shaping:            true,
+						Buckets:            buckets,
+						GlobalBucket:       ptsconn.GlobalBuckets[urlregex],
+						URLRegex:           urlregex,
+						RangeStart:         rangeStart,
+						ByteOffset:         rangeStart,
+						HeaderLen:          int64(len(dump)),
+						HeaderBytesWritten: 0,
+					}
+					// Get the next action to perform, if there.
+					ptsconn.Context.NextActionInfo = ptsconn.GetNextActionFromByte(rangeStart)
+					// Check if response lies in a throttled byte range.
+					ptsconn.Context.ThrottleContext = ptsconn.GetCurrentThrottle(rangeStart)
+					if ptsconn.Context.ThrottleContext.ThrottleNow {
+						ptsconn.Context.Buckets.WriteBucket.SetCapacity(
+							ptsconn.Context.ThrottleContext.Bandwidth)
+					}
+					log.Infof(
+						"trafficshape: Request %s with Range Start: %d matches a Shaping request %s. Enforcing Traffic shaping.",
+						req.URL, rangeStart, urlregex)
+				}
+				break
+			}
+		}
+	}
 
 	// if original response was a chunked encoding preserve it
 	if wasChunked {
@@ -713,14 +747,19 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 	if res.Request.Method == http.MethodConnect {
 		res.ContentLength = -1
 	}
-	err = res.Write(brw)
+	if streaming {
+		err = res.Write(flushWriter{brw.Writer})
+	} else {
+		err = res.Write(brw)
+	}
 	if err != nil {
 		log.Errorf("martian: got error while writing response back to client: %v", err)
 		if _, ok := err.(*trafficshape.ErrForceClose); ok {
 			closing = errClose
 		}
-		// closes if upstream stop responding
-		if errors.Is(err, io.ErrUnexpectedEOF) {
+		// closes if upstream stop responding, or on any error mid-body while
+		// streaming since part of the response has already reached the client
+		if streaming || errors.Is(err, io.ErrUnexpectedEOF) {
 			closing = errClose
 		}
 	}
@@ -767,6 +806,18 @@ func relayUpgrade(res *http.Response, conn net.Conn, brw *bufio.ReadWriter) erro
 	return errClose
 }
 
+// flushWriter flushes after every write so each chunk reaches the client
+// as soon as it is received.
+type flushWriter struct{ w *bufio.Writer }
+
+func (f flushWriter) Write(b []byte) (int, error) {
+	n, err := f.w.Write(b)
+	if err != nil {
+		return n, err
+	}
+	return n, f.w.Flush()
+}
+
 // Checks whether chunked is part of the encodings stack. (taken from std lib)
 func chunked(te []string) bool { return len(te) > 0 && te[0] == "chunked" }
 
@@ -792,36 +843,95 @@ func (p *Proxy) roundTrip(ctx *Context, req *http.Request) (*http.Response, erro
 }
 
 func (p *Proxy) connect(req *http.Request) (*http.Response, net.Conn, error) {
-	var (
-		conn net.Conn
-		err  error
-	)
-
-	if p.proxyURL != nil {
-		log.Debugf("martian: CONNECT with downstream proxy: %s", p.proxyURL.Host)
-
-		log.Debugf("martian: CONNECT with downstream proxy: %s", p.proxyURL.Host)
-
-		var dialer proxy.Dialer
-		dialer, err = proxy.FromURL(
-			p.proxyURL, &net.Dialer{
-				Timeout:   3 * time.Second,
-				KeepAlive: 3 * time.Second,
-			},
-		)
+	if p.proxyURL == nil {
+		log.Debugf("martian: CONNECT to host directly: %s", req.URL.Host)
+		conn, err := p.dialContext(req.Context(), "tcp", req.URL.Host)
 		if err != nil {
 			return nil, nil, err
 		}
-
-		conn, err = dialer.Dial("tcp", req.URL.Host)
-	} else {
-		log.Debugf("martian: CONNECT to host directly: %s", req.URL.Host)
-		conn, err = p.dialContext(req.Context(), "tcp", req.URL.Host)
+		return proxyutil.NewResponse(http.StatusOK, nil, req), conn, nil
 	}
 
+	log.Debugf("martian: CONNECT with downstream proxy: %s", p.proxyURL.Host)
+	switch p.proxyURL.Scheme {
+	case "socks5", "socks5h":
+		dialer, err := proxy.FromURL(p.proxyURL, contextDialer(p.dialContext))
+		if err != nil {
+			return nil, nil, err
+		}
+		conn, err := dialer.Dial("tcp", req.URL.Host)
+		if err != nil {
+			return nil, nil, err
+		}
+		return proxyutil.NewResponse(http.StatusOK, nil, req), conn, nil
+	case "", "http", "https":
+		return p.connectViaHTTPProxy(req)
+	default:
+		return nil, nil, fmt.Errorf("unsupported downstream proxy scheme %q", p.proxyURL.Scheme)
+	}
+}
+
+// connectViaHTTPProxy forwards the CONNECT to an HTTP downstream proxy and
+// returns its response, so the client sees the downstream proxy's verdict.
+func (p *Proxy) connectViaHTTPProxy(req *http.Request) (*http.Response, net.Conn, error) {
+	conn, err := p.dialContext(req.Context(), "tcp", p.proxyURL.Host)
 	if err != nil {
 		return nil, nil, err
 	}
+	if p.proxyURL.Scheme == "https" {
+		var cfg *tls.Config
+		if tr, ok := p.roundTripper.(*http.Transport); ok {
+			cfg = tr.TLSClientConfig.Clone()
+		}
+		if cfg == nil {
+			cfg = &tls.Config{}
+		}
+		if cfg.ServerName == "" {
+			cfg.ServerName = p.proxyURL.Hostname()
+		}
+		tlsconn := tls.Client(conn, cfg)
+		if err := tlsconn.HandshakeContext(req.Context()); err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
+		conn = tlsconn
+	}
+	creq := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Opaque: req.URL.Host},
+		Host:   req.URL.Host,
+		Header: make(http.Header),
+	}
+	if u := p.proxyURL.User; u != nil {
+		password, _ := u.Password()
+		creq.SetBasicAuth(u.Username(), password)
+		creq.Header.Set("Proxy-Authorization", creq.Header.Get("Authorization"))
+		creq.Header.Del("Authorization")
+	}
+	if err := creq.Write(conn); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	br := bufio.NewReader(conn)
+	res, err := http.ReadResponse(br, creq)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	res.Request = req
+	// Tunnel bytes the downstream sent right after its response may already
+	// be buffered in br.
+	return res, &peekedConn{conn, br}, nil
+}
 
-	return proxyutil.NewResponse(http.StatusOK, nil, req), conn, nil
+// contextDialer adapts a DialFunc to the proxy.Dialer interfaces so SOCKS
+// tunnels use the same dialer as direct connections.
+type contextDialer DialFunc
+
+func (d contextDialer) Dial(network, addr string) (net.Conn, error) {
+	return d(context.Background(), network, addr)
+}
+
+func (d contextDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d(ctx, network, addr)
 }
