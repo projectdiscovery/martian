@@ -36,6 +36,7 @@ import (
 	"github.com/projectdiscovery/martian/v3/proxyutil"
 	"github.com/projectdiscovery/martian/v3/trafficshape"
 	stringsutil "github.com/projectdiscovery/utils/strings"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/proxy"
 )
 
@@ -361,7 +362,8 @@ func (p *Proxy) readRequest(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) 
 		}
 
 		// Miscellaneous Changes
-		if p.Miscellaneous.SetH1ConnectionHeader && r.Header != nil {
+		// An upgrade needs "Connection: Upgrade" to reach the server intact.
+		if p.Miscellaneous.SetH1ConnectionHeader && r.Header != nil && !isUpgradeRequest(r) {
 			r.Header.Set("Connection", "close")
 		}
 		if p.Miscellaneous.StripProxyHeaders && r.Header != nil {
@@ -829,6 +831,10 @@ func (f flushWriter) Write(b []byte) (int, error) {
 		return n, err
 	}
 	return n, f.w.Flush()
+}
+
+func isUpgradeRequest(r *http.Request) bool {
+	return r.Header.Get("Upgrade") != "" && httpguts.HeaderValuesContainsToken(r.Header["Connection"], "upgrade")
 }
 
 // Checks whether chunked is part of the encodings stack. (taken from std lib)
