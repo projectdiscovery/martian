@@ -57,7 +57,7 @@ func init() {
 // file paths (still rooted at rootPath).
 func NewModifier(rootPath string) *Modifier {
 	return &Modifier{
-		rootPath:      path.Clean(rootPath),
+		rootPath:      filepath.Clean(rootPath),
 		explicitPaths: make(map[string]string),
 	}
 }
@@ -78,8 +78,9 @@ func (s *Modifier) ModifyRequest(req *http.Request) error {
 // will be a 404. ModifyResponse will return a 404 for any path that is defined in s.explictPaths
 // and that does not exist locally, even if that file does exist in s.rootPath.
 func (s *Modifier) ModifyResponse(res *http.Response) error {
-	reqpth := filepath.Clean(res.Request.URL.Path)
-	fpth := filepath.Join(s.rootPath, reqpth)
+	reqpth := path.Clean(res.Request.URL.Path)
+	sep := string(filepath.Separator)
+	fpth := filepath.Join(s.rootPath, filepath.Clean(sep+strings.TrimLeft(filepath.FromSlash(reqpth), sep)))
 
 	if _, ok := s.explicitPaths[reqpth]; ok {
 		fpth = filepath.Join(s.rootPath, s.explicitPaths[reqpth])

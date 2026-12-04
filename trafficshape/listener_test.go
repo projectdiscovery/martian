@@ -571,3 +571,24 @@ func TestActionsAfterUpdatingCounts(t *testing.T) {
 		t.Errorf("NextActionInfo at %d got %+v, want %+v", 1015, got, want)
 	}
 }
+
+func TestCheckExistenceAndValidityAtSameInstant(t *testing.T) {
+	// On platforms with a coarse clock the shape can be modified and the
+	// connection established at the same reported instant.
+	now := time.Now()
+	c := &Conn{
+		Shapes: &urlShapes{
+			M:                map[string]*urlShape{"http://example/example": {Shape: &Shape{}}},
+			LastModifiedTime: now,
+		},
+		Established: now,
+	}
+	if !c.CheckExistenceAndValidity("http://example/example") {
+		t.Error("CheckExistenceAndValidity(): got false for a shape modified when the connection was established, want true")
+	}
+
+	c.Shapes.LastModifiedTime = now.Add(time.Millisecond)
+	if c.CheckExistenceAndValidity("http://example/example") {
+		t.Error("CheckExistenceAndValidity(): got true for a shape modified after the connection was established, want false")
+	}
+}
