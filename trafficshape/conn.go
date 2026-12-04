@@ -191,7 +191,7 @@ func min(x, y int64) int64 {
 // updated url shape map to traffic shape older connections.
 // Important: Assumes you have acquired the required locks and will release them youself.
 func (c *Conn) CheckExistenceAndValidity(URLRegex string) bool {
-	shapeStillValid := c.Shapes.LastModifiedTime.Before(c.Established)
+	shapeStillValid := !c.Shapes.LastModifiedTime.After(c.Established)
 	_, p := c.Shapes.M[URLRegex]
 	return p && shapeStillValid
 }

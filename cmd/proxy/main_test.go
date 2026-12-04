@@ -18,6 +18,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -26,12 +27,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	mlog "github.com/projectdiscovery/martian/v3/log"
 	"github.com/projectdiscovery/martian/v3/mitm"
 )
+
+func TestLogLevelFlagDefault(t *testing.T) {
+	// Errors are logged unless -v=0 is passed explicitly.
+	if got, want := flag.Lookup("v").DefValue, strconv.Itoa(mlog.Error); got != want {
+		t.Errorf("-v default: got %s, want %s", got, want)
+	}
+}
 
 func waitForProxy(t *testing.T, c *http.Client, apiURL string) {
 	timeout := 5 * time.Second
@@ -69,6 +80,14 @@ func parseURL(t *testing.T, u string) *url.URL {
 	return p
 }
 
+// stopProxy interrupts the proxy so it can shut down cleanly, falling back to
+// killing it where interrupts cannot be delivered (Windows).
+func stopProxy(cmd *exec.Cmd) {
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		cmd.Process.Kill()
+	}
+}
+
 func TestProxyMain(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", t.Name())
 	if err != nil {
@@ -78,6 +97,9 @@ func TestProxyMain(t *testing.T) {
 
 	// Build proxy binary
 	binPath := filepath.Join(tempDir, "proxy")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
 	cmd := exec.Command("go", "build", "-o", binPath)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -96,7 +118,7 @@ func TestProxyMain(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer cmd.Wait()
-		defer cmd.Process.Signal(os.Interrupt)
+		defer stopProxy(cmd)
 
 		proxyURL := "http://localhost" + proxyPort
 		apiURL := "http://localhost" + apiPort
@@ -189,7 +211,7 @@ func TestProxyMain(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer cmd.Wait()
-		defer cmd.Process.Signal(os.Interrupt)
+		defer stopProxy(cmd)
 
 		proxyURL := "http://localhost" + proxyPort
 		apiURL := "http://localhost" + apiPort
@@ -268,7 +290,7 @@ func TestProxyMain(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer cmd.Wait()
-		defer cmd.Process.Signal(os.Interrupt)
+		defer stopProxy(cmd)
 
 		dsProxyURL := "http://localhost" + dsProxyPort
 		dsAPIURL := "http://localhost" + dsAPIPort
@@ -315,7 +337,7 @@ func TestProxyMain(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer cmd.Wait()
-		defer cmd.Process.Signal(os.Interrupt)
+		defer stopProxy(cmd)
 
 		proxyURL := "http://localhost" + proxyPort
 		apiURL := "http://localhost" + apiPort
