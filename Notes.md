@@ -41,7 +41,7 @@ https://github.com/chimurai/http-proxy-middleware/issues/324
 
 ### HTTP/2 from Clients
 
-Set `Miscellaneous.InterceptHTTP2` to offer `h2` on intercepted TLS connections. Each stream is then served by `golang.org/x/net/http2` and goes through the request modifiers, the round tripper and the response modifiers like an HTTP/1 request, so gRPC and other HTTP/2 only clients can be inspected and modified.
+Set `Miscellaneous.InterceptHTTP2` to offer `h2` on intercepted TLS connections. Each stream is then served by the HTTP/2 server in `net/http` and goes through the request modifiers, the round tripper and the response modifiers like an HTTP/1 request, so gRPC and other HTTP/2 only clients can be inspected and modified.
 
 - Hosts the MITM config's HTTP/2 relay (`mitm.Config.SetH2Config`) allows keep using the relay.
 - A stream's session shares its values with the connection's session. Hijacking a stream gives a connection that collects an HTTP/1 response, which is then sent on the stream.

@@ -5,16 +5,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
+	stdlog "log"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/projectdiscovery/martian/v3/log"
 	"github.com/projectdiscovery/martian/v3/proxyutil"
-	"golang.org/x/net/http2"
 )
 
 // serveH2 serves an intercepted connection on which the client negotiated
@@ -27,29 +29,63 @@ func (p *Proxy) serveH2(session *Session, conn *tls.Conn) error {
 		log.Debugf("martian: failed to clear deadline: %v", err)
 	}
 
-	hs := &http.Server{}
-	h2s := &http2.Server{IdleTimeout: p.timeout}
-	if err := http2.ConfigureServer(hs, h2s); err != nil {
-		return err
-	}
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-p.closing:
-			// Sends GOAWAY and lets the streams in flight finish.
-			_ = hs.Shutdown(context.Background())
-		case <-done:
-		}
-	}()
-
-	h2s.ServeConn(conn, &http2.ServeConnOpts{
-		BaseConfig: hs,
+	l := &connListener{conn: conn, closed: make(chan struct{})}
+	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			p.serveH2Stream(session, conn, w, req)
 		}),
-	})
+		IdleTimeout: p.timeout,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateClosed {
+				_ = l.Close()
+			}
+		},
+		ErrorLog: stdlog.New(debugLogWriter{}, "", 0),
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(l) }()
+
+	select {
+	case <-l.closed:
+	case <-p.closing:
+		// Sends GOAWAY and waits for the streams in flight to finish.
+		_ = srv.Shutdown(context.Background())
+	}
+	if err := <-served; !errors.Is(err, net.ErrClosed) && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
 	return errClose
+}
+
+// connListener hands one connection to http.Server.Serve.
+type connListener struct {
+	conn      net.Conn
+	accepted  bool
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func (l *connListener) Accept() (net.Conn, error) {
+	if !l.accepted {
+		l.accepted = true
+		return l.conn, nil
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *connListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *connListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+type debugLogWriter struct{}
+
+func (debugLogWriter) Write(b []byte) (int, error) {
+	log.Debugf("martian: %s", bytes.TrimSpace(b))
+	return len(b), nil
 }
 
 func (p *Proxy) serveH2Stream(parent *Session, conn net.Conn, w http.ResponseWriter, req *http.Request) {
@@ -90,7 +126,7 @@ func (p *Proxy) serveH2Stream(parent *Session, conn net.Conn, w http.ResponseWri
 		res = proxyutil.NewResponse(http.StatusBadGateway, nil, req)
 		proxyutil.Warning(res.Header, err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 
 	if chunked(res.TransferEncoding) && !p.Miscellaneous.StreamChunkedResponses {
 		bufferBody(res)
@@ -115,7 +151,7 @@ func writeHijackedResponse(w http.ResponseWriter, conn *streamConn, req *http.Re
 		log.Debugf("martian: no response from hijacked stream: %v", err)
 		panic(http.ErrAbortHandler)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	writeH2Response(w, res)
 }
 
