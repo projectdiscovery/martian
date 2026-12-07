@@ -283,6 +283,12 @@ func TestInterceptHTTP2(t *testing.T) {
 	if res.StatusCode != http.StatusProxyAuthRequired || body != "denied" || res.Header.Get("Proxy-Authenticate") != "Basic" {
 		t.Fatalf("hijacked response: %d %q %v", res.StatusCode, body, res.Header)
 	}
+	// The response had neither, so the proxy must not add them.
+	for _, k := range []string{"Content-Type", "Date"} {
+		if v, ok := res.Header[k]; ok {
+			t.Fatalf("%s: %q was added to the hijacked response", k, v)
+		}
+	}
 	if n := connects.Load(); n != 1 {
 		t.Fatalf("CONNECT requests = %d, want every request on one connection", n)
 	}

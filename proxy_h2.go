@@ -173,6 +173,13 @@ func writeH2Response(w http.ResponseWriter, res *http.Response) {
 	for _, k := range connectionHeaders {
 		h.Del(k)
 	}
+	// Without a value the server would make these up, which the HTTP/1 path
+	// does not do either.
+	for _, k := range []string{"Content-Type", "Date"} {
+		if _, ok := h[k]; !ok {
+			h[k] = nil
+		}
+	}
 	// As with HTTP/1, the length comes from the response, which modifiers
 	// keep in step with the body they set.
 	h.Del("Content-Length")
