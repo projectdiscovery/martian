@@ -287,3 +287,75 @@ func TestInterceptHTTP2(t *testing.T) {
 		t.Fatalf("CONNECT requests = %d, want every request on one connection", n)
 	}
 }
+
+func TestInterceptHTTP2CloseFinishesStreams(t *testing.T) {
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(arrived)
+		<-release
+		_, _ = io.WriteString(w, "late")
+	}))
+	defer upstream.Close()
+
+	p := martian.NewProxy()
+	mc, err := mitm.NewConfig(h2testing.CA, h2testing.CAKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetMITM(mc)
+	p.SetRoundTripper(&http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}})
+	p.Miscellaneous.InterceptHTTP2 = true
+	pl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = p.Serve(pl) }()
+
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(&url.URL{Scheme: "http", Host: pl.Addr().String()}),
+			TLSClientConfig:   &tls.Config{RootCAs: h2testing.RootCAs},
+			ForceAttemptHTTP2: true,
+		},
+	}
+	defer client.CloseIdleConnections()
+	type result struct {
+		body string
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		res, err := client.Get(upstream.URL)
+		if err != nil {
+			got <- result{err: err}
+			return
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		got <- result{string(body), err}
+	}()
+	<-arrived
+
+	closed := make(chan struct{})
+	go func() {
+		p.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a stream was in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+
+	if r := <-got; r.err != nil || r.body != "late" {
+		t.Fatalf("in flight request: %q, %v", r.body, r.err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the stream finished")
+	}
+}
