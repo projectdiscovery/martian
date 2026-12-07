@@ -8,8 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,4 +184,106 @@ func dialConnect(ctx context.Context, proxyAddr, addr string) (net.Conn, error) 
 		return nil, fmt.Errorf("unexpected bytes after CONNECT response")
 	}
 	return conn, nil
+}
+
+func TestInterceptHTTP2(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Trailer", "X-Trailer")
+		w.Header().Set("Keep-Alive", "timeout=5")
+		w.Header().Set("X-Session", r.Header.Get("X-Session"))
+		_, _ = io.WriteString(w, "body")
+		w.Header().Set("X-Trailer", "done")
+	}))
+	defer upstream.Close()
+
+	p := martian.NewProxy()
+	defer p.Close()
+	mc, err := mitm.NewConfig(h2testing.CA, h2testing.CAKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetMITM(mc)
+	p.SetRoundTripper(&http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}})
+	p.Miscellaneous.InterceptHTTP2 = true
+
+	var connects atomic.Int32
+	p.SetRequestModifier(martian.RequestModifierFunc(func(req *http.Request) error {
+		session := martian.NewContext(req).Session()
+		if req.Method == http.MethodConnect {
+			connects.Add(1)
+			session.Set("user", "alice")
+			return nil
+		}
+		user, _ := session.Get("user")
+		req.Header.Set("X-Session", fmt.Sprint(user))
+		if req.URL.Path != "/hijack" {
+			return nil
+		}
+		conn, brw, err := session.Hijack()
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		_, _ = brw.WriteString("HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nProxy-Authenticate: Basic\r\nContent-Length: 6\r\n\r\ndenied")
+		return brw.Flush()
+	}))
+
+	// Go's transport drops Connection from upstream responses, but modifiers
+	// may set it, as proxify does on redirects.
+	p.SetResponseModifier(martian.ResponseModifierFunc(func(res *http.Response) error {
+		res.Header.Set("Connection", "close, X-Hop")
+		res.Header.Set("X-Hop", "1")
+		return nil
+	}))
+
+	pl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = p.Serve(pl) }()
+
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(&url.URL{Scheme: "http", Host: pl.Addr().String()}),
+			TLSClientConfig:   &tls.Config{RootCAs: h2testing.RootCAs},
+			ForceAttemptHTTP2: true,
+		},
+	}
+	defer client.CloseIdleConnections()
+	get := func(path string) (*http.Response, string) {
+		t.Helper()
+		res, err := client.Get(upstream.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ProtoMajor != 2 {
+			t.Fatalf("%s: proto = %s, want HTTP/2", path, res.Proto)
+		}
+		return res, string(body)
+	}
+
+	for i := 0; i < 2; i++ {
+		res, body := get("/")
+		if body != "body" || res.Header.Get("X-Session") != "alice" || res.Trailer.Get("X-Trailer") != "done" {
+			t.Fatalf("body %q, X-Session %q, trailer %q", body, res.Header.Get("X-Session"), res.Trailer.Get("X-Trailer"))
+		}
+		for _, k := range []string{"Connection", "X-Hop", "Keep-Alive"} {
+			if v, ok := res.Header[k]; ok {
+				t.Fatalf("connection specific header %s: %q reached the client", k, v)
+			}
+		}
+	}
+	res, body := get("/hijack")
+	if res.StatusCode != http.StatusProxyAuthRequired || body != "denied" || res.Header.Get("Proxy-Authenticate") != "Basic" {
+		t.Fatalf("hijacked response: %d %q %v", res.StatusCode, body, res.Header)
+	}
+	if n := connects.Load(); n != 1 {
+		t.Fatalf("CONNECT requests = %d, want every request on one connection", n)
+	}
 }
