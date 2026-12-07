@@ -107,6 +107,9 @@ func (p *Proxy) serveH2Stream(parent *Session, conn net.Conn, w http.ResponseWri
 	req.URL.Scheme = "https"
 	req.URL.Host = req.Host
 	req.RequestURI = ""
+	if p.Miscellaneous.StripProxyHeaders {
+		stripProxyHeaders(req.Header)
+	}
 
 	link(req, ctx)
 	defer unlink(req)
@@ -126,7 +129,9 @@ func (p *Proxy) serveH2Stream(parent *Session, conn net.Conn, w http.ResponseWri
 		res = proxyutil.NewResponse(http.StatusBadGateway, nil, req)
 		proxyutil.Warning(res.Header, err)
 	}
-	defer func() { _ = res.Body.Close() }()
+	// Modifiers may replace the body or set it to nil, as with HTTP/1 the
+	// one from the round trip is closed.
+	defer func(body io.Closer) { _ = body.Close() }(res.Body)
 
 	if chunked(res.TransferEncoding) && !p.Miscellaneous.StreamChunkedResponses {
 		bufferBody(res)
@@ -181,9 +186,10 @@ func writeH2Response(w http.ResponseWriter, res *http.Response) {
 		}
 	}
 	// As with HTTP/1, the length comes from the response, which modifiers
-	// keep in step with the body they set.
+	// keep in step with the body they set. 204 and 304 responses have no
+	// body, so they get no length.
 	h.Del("Content-Length")
-	if res.ContentLength >= 0 {
+	if res.ContentLength >= 0 && res.StatusCode != http.StatusNoContent && res.StatusCode != http.StatusNotModified {
 		h.Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
 	}
 	w.WriteHeader(res.StatusCode)

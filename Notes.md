@@ -47,3 +47,5 @@ Set `Miscellaneous.InterceptHTTP2` to offer `h2` on intercepted TLS connections.
 - A stream's session shares its values with the connection's session. Hijacking a stream gives a connection that collects an HTTP/1 response, which is then sent on the stream.
 - Responses are flushed as they arrive and trailers are forwarded. Connection specific headers are removed, as HTTP/2 does not allow them.
 - WebSocket over HTTP/2 (RFC 8441) is not supported; clients fall back to HTTP/1.1 for it.
+- `Miscellaneous.StripProxyHeaders` applies to streams. `Miscellaneous.SetH1ConnectionHeader` does not, as HTTP/2 has no `Connection` header and streams share the connection.
+- gRPC needs HTTP/2 to the upstream as well. An `http.Transport` with a custom dialer or TLS config, which includes the default round tripper, only attempts HTTP/2 with `ForceAttemptHTTP2: true`. Without it, or another HTTP/2 capable round tripper, the upstream refuses the HTTP/1.1 request and gRPC calls get a 502.

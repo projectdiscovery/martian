@@ -99,7 +99,12 @@ type Miscellaneous struct {
 	StreamChunkedResponses bool
 	// Offer HTTP/2 to clients on intercepted TLS connections and pass every
 	// stream through the modifiers like an HTTP/1 request. Hosts allowed by
-	// the MITM config's HTTP/2 relay keep using the relay.
+	// the MITM config's HTTP/2 relay keep using the relay. StripProxyHeaders
+	// applies to the streams, SetH1ConnectionHeader does not. gRPC also needs
+	// HTTP/2 upstream, which an *http.Transport with a custom dialer or TLS
+	// config only attempts with ForceAttemptHTTP2. The default round tripper
+	// has a custom dialer, so without ForceAttemptHTTP2 or another HTTP/2
+	// capable round tripper gRPC calls get a 502.
 	InterceptHTTP2 bool
 }
 
@@ -372,11 +377,7 @@ func (p *Proxy) readRequest(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) 
 			r.Header.Set("Connection", "close")
 		}
 		if p.Miscellaneous.StripProxyHeaders && r.Header != nil {
-			for k := range r.Header {
-				if stringsutil.HasPrefixI(k, "Proxy-") {
-					r.Header.Del(k)
-				}
-			}
+			stripProxyHeaders(r.Header)
 		}
 		reqc <- r
 	}()
@@ -408,6 +409,14 @@ func (p *Proxy) readRequest(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) 
 		req.Body = tempBody
 	}
 	return req, nil
+}
+
+func stripProxyHeaders(h http.Header) {
+	for k := range h {
+		if stringsutil.HasPrefixI(k, "Proxy-") {
+			h.Del(k)
+		}
+	}
 }
 
 func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *Session, brw *bufio.ReadWriter, conn net.Conn) error {

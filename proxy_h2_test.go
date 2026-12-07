@@ -297,12 +297,16 @@ func TestInterceptHTTP2(t *testing.T) {
 func TestInterceptHTTP2CloseFinishesStreams(t *testing.T) {
 	arrived := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(arrived)
 		<-release
 		_, _ = io.WriteString(w, "late")
 	}))
 	defer upstream.Close()
+	// Close waits for the handler, so a failure must release it first.
+	defer unblock()
 
 	p := martian.NewProxy()
 	mc, err := mitm.NewConfig(h2testing.CA, h2testing.CAKey)
@@ -342,7 +346,11 @@ func TestInterceptHTTP2CloseFinishesStreams(t *testing.T) {
 		body, err := io.ReadAll(res.Body)
 		got <- result{string(body), err}
 	}()
-	<-arrived
+	select {
+	case <-arrived:
+	case r := <-got:
+		t.Fatalf("request did not reach upstream: %q, %v", r.body, r.err)
+	}
 
 	closed := make(chan struct{})
 	go func() {
@@ -354,7 +362,7 @@ func TestInterceptHTTP2CloseFinishesStreams(t *testing.T) {
 		t.Fatal("Close returned while a stream was in flight")
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(release)
+	unblock()
 
 	if r := <-got; r.err != nil || r.body != "late" {
 		t.Fatalf("in flight request: %q, %v", r.body, r.err)
@@ -363,5 +371,117 @@ func TestInterceptHTTP2CloseFinishesStreams(t *testing.T) {
 	case <-closed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not return after the stream finished")
+	}
+}
+
+// interceptH2 starts a proxy that intercepts HTTP/2 and returns a client that
+// talks HTTP/2 to it.
+func interceptH2(t *testing.T, configure func(*martian.Proxy)) *http.Client {
+	t.Helper()
+	p := martian.NewProxy()
+	t.Cleanup(p.Close)
+	mc, err := mitm.NewConfig(h2testing.CA, h2testing.CAKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetMITM(mc)
+	p.SetRoundTripper(&http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}})
+	p.Miscellaneous.InterceptHTTP2 = true
+	configure(p)
+	pl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = p.Serve(pl) }()
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(&url.URL{Scheme: "http", Host: pl.Addr().String()}),
+			TLSClientConfig:   &tls.Config{RootCAs: h2testing.RootCAs},
+			ForceAttemptHTTP2: true,
+		},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
+func TestInterceptHTTP2StripProxyHeaders(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Proxy-Foo", r.Header.Get("Proxy-Foo"))
+		w.Header().Set("X-Other", r.Header.Get("X-Other"))
+	}))
+	defer upstream.Close()
+	client := interceptH2(t, func(p *martian.Proxy) { p.Miscellaneous.StripProxyHeaders = true })
+
+	req, err := http.NewRequest(http.MethodGet, upstream.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Proxy-Foo", "secret")
+	req.Header.Set("X-Other", "kept")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.ProtoMajor != 2 {
+		t.Fatalf("proto = %s, want HTTP/2", res.Proto)
+	}
+	if v := res.Header.Get("X-Proxy-Foo"); v != "" {
+		t.Fatalf("Proxy-Foo: %q reached upstream", v)
+	}
+	if v := res.Header.Get("X-Other"); v != "kept" {
+		t.Fatalf("X-Other = %q, want kept", v)
+	}
+}
+
+func TestInterceptHTTP2NilBody(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "dropped")
+	}))
+	defer upstream.Close()
+	client := interceptH2(t, func(p *martian.Proxy) {
+		p.SetResponseModifier(martian.ResponseModifierFunc(func(res *http.Response) error {
+			_ = res.Body.Close()
+			res.Body = nil
+			res.ContentLength = 0
+			return nil
+		}))
+	})
+
+	res, err := client.Get(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != http.StatusOK || len(body) != 0 {
+		t.Fatalf("response: %d %q %v", res.StatusCode, body, err)
+	}
+}
+
+func TestInterceptHTTP2NoContentLengthWithoutBody(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/not-modified" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	client := interceptH2(t, func(*martian.Proxy) {})
+
+	for path, status := range map[string]int{"/no-content": http.StatusNoContent, "/not-modified": http.StatusNotModified} {
+		res, err := client.Get(upstream.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.ProtoMajor != 2 || res.StatusCode != status {
+			t.Fatalf("%s: %s %d, want HTTP/2 %d", path, res.Proto, res.StatusCode, status)
+		}
+		if v, ok := res.Header["Content-Length"]; ok {
+			t.Fatalf("%s: Content-Length %q sent with %d", path, v, status)
+		}
 	}
 }
