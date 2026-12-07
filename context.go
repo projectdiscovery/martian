@@ -47,6 +47,10 @@ type Session struct {
 	conn     net.Conn
 	brw      *bufio.ReadWriter
 	vals     map[string]interface{}
+	// parent is the connection's session when this one belongs to an
+	// HTTP/2 stream. Values are shared with it so state such as proxy
+	// authentication carries across streams.
+	parent *Session
 }
 
 var (
@@ -134,6 +138,9 @@ func (s *Session) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, fmt.Errorf("martian: session has already been hijacked")
 	}
 	s.hijacked = true
+	if s.brw == nil && s.conn != nil {
+		s.brw = bufio.NewReadWriter(bufio.NewReader(s.conn), bufio.NewWriter(s.conn))
+	}
 
 	return s.conn, s.brw, nil
 }
@@ -158,6 +165,9 @@ func (s *Session) Hijacked() bool {
 
 // Get takes key and returns the associated value from the session.
 func (s *Session) Get(key string) (interface{}, bool) {
+	if s.parent != nil {
+		return s.parent.Get(key)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -169,6 +179,10 @@ func (s *Session) Get(key string) (interface{}, bool) {
 // Set takes a key and associates it with val in the session. The value is
 // persisted for the entire session across multiple requests and responses.
 func (s *Session) Set(key string, val interface{}) {
+	if s.parent != nil {
+		s.parent.Set(key, val)
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

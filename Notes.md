@@ -38,3 +38,14 @@ https://github.com/golang/go/blob/master/src/net/http/httputil/reverseproxy.go
 https://stackoverflow.com/questions/29486086/how-http2-http1-1-proxy-handle-the-transfer-encoding
 https://github.com/chimurai/http-proxy-middleware/issues/324
 ```
+
+### HTTP/2 from Clients
+
+Set `Miscellaneous.InterceptHTTP2` to offer `h2` on intercepted TLS connections. Each stream is then served by the HTTP/2 server in `net/http` and goes through the request modifiers, the round tripper and the response modifiers like an HTTP/1 request, so gRPC and other HTTP/2 only clients can be inspected and modified.
+
+- Hosts the MITM config's HTTP/2 relay (`mitm.Config.SetH2Config`) allows keep using the relay.
+- A stream's session shares its values with the connection's session. Hijacking a stream gives a connection that collects an HTTP/1 response, which is then sent on the stream.
+- Responses are flushed as they arrive and trailers are forwarded. Connection specific headers are removed, as HTTP/2 does not allow them.
+- WebSocket over HTTP/2 (RFC 8441) is not supported; clients fall back to HTTP/1.1 for it.
+- `Miscellaneous.StripProxyHeaders` applies to streams. `Miscellaneous.SetH1ConnectionHeader` does not, as HTTP/2 has no `Connection` header and streams share the connection.
+- gRPC needs HTTP/2 to the upstream as well. An `http.Transport` with a custom dialer or TLS config, which includes the default round tripper, only attempts HTTP/2 with `ForceAttemptHTTP2: true`. Without it, or another HTTP/2 capable round tripper, the upstream refuses the HTTP/1.1 request and gRPC calls get a 502.
