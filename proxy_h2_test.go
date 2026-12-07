@@ -1,0 +1,184 @@
+package martian_test
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/projectdiscovery/martian/v3"
+	h2testing "github.com/projectdiscovery/martian/v3/h2/testing"
+	tspb "github.com/projectdiscovery/martian/v3/h2/testservice"
+	"github.com/projectdiscovery/martian/v3/mitm"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+)
+
+// recorder lists the requests it sees and tags every response.
+type recorder struct {
+	mu    sync.Mutex
+	paths []string
+}
+
+func (r *recorder) ModifyRequest(req *http.Request) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.paths = append(r.paths, req.Method+" "+req.Proto+" "+req.URL.String())
+	return nil
+}
+
+func (r *recorder) ModifyResponse(res *http.Response) error {
+	res.Header.Set("X-Martian", "seen")
+	return nil
+}
+
+func (r *recorder) seen() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.paths...)
+}
+
+func TestInterceptHTTP2GRPC(t *testing.T) {
+	server := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(h2testing.Localhost)))
+	tspb.RegisterTestServiceServer(server, &h2testing.Server{})
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.Serve(lis) }()
+	defer server.Stop()
+
+	// The test certificates are issued for the hostname, which need not resolve.
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := fmt.Sprintf("%s:%d", hostname, lis.Addr().(*net.TCPAddr).Port)
+
+	p := martian.NewProxy()
+	defer p.Close()
+	mc, err := mitm.NewConfig(h2testing.CA, h2testing.CAKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.SetMITM(mc)
+	p.SetRoundTripper(&http.Transport{
+		TLSClientConfig:   &tls.Config{RootCAs: h2testing.RootCAs},
+		ForceAttemptHTTP2: true,
+	})
+	p.SetDialContext(func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, lis.Addr().String())
+	})
+	rec := &recorder{}
+	p.SetRequestModifier(rec)
+	p.SetResponseModifier(rec)
+	p.Miscellaneous.InterceptHTTP2 = true
+
+	pl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = p.Serve(pl) }()
+
+	conn, err := grpc.NewClient("passthrough:///"+target,
+		grpc.WithTransportCredentials(h2testing.ClientTLS),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			return dialConnect(ctx, pl.Addr().String(), addr)
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client := tspb.NewTestServiceClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var header metadata.MD
+	echo, err := client.Echo(ctx, &tspb.EchoRequest{Payload: "hello"}, grpc.Header(&header))
+	if err != nil {
+		t.Fatalf("Echo: %v", err)
+	}
+	if echo.GetPayload() != "hello" {
+		t.Fatalf("Echo payload = %q, want hello", echo.GetPayload())
+	}
+	if got := header.Get("x-martian"); len(got) != 1 || got[0] != "seen" {
+		t.Fatalf("x-martian header = %v, want the response modifier's value", got)
+	}
+
+	sum, err := client.Sum(ctx, &tspb.SumRequest{Values: []int32{1, 2, 3}})
+	if err != nil {
+		t.Fatalf("Sum: %v", err)
+	}
+	if sum.GetValue() != 6 {
+		t.Fatalf("Sum = %d, want 6", sum.GetValue())
+	}
+
+	stream, err := client.DoubleEcho(ctx)
+	if err != nil {
+		t.Fatalf("DoubleEcho: %v", err)
+	}
+	for _, msg := range []string{"one", "two"} {
+		if err := stream.Send(&tspb.EchoRequest{Payload: msg}); err != nil {
+			t.Fatal(err)
+		}
+		// Replies arrive while the request body is still open.
+		for i := 0; i < 2; i++ {
+			res, err := stream.Recv()
+			if err != nil {
+				t.Fatalf("DoubleEcho Recv: %v", err)
+			}
+			if res.GetPayload() != msg {
+				t.Fatalf("DoubleEcho payload = %q, want %q", res.GetPayload(), msg)
+			}
+		}
+	}
+	if err := stream.CloseSend(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("DoubleEcho end = %v, want io.EOF", err)
+	}
+
+	want := []string{
+		"CONNECT HTTP/1.1 https://" + target,
+		"POST HTTP/2.0 https://" + target + "/test_service.TestService/Echo",
+		"POST HTTP/2.0 https://" + target + "/test_service.TestService/Sum",
+		"POST HTTP/2.0 https://" + target + "/test_service.TestService/DoubleEcho",
+	}
+	got := rec.seen()
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("requests seen by the modifier:\n got %q\nwant %q", got, want)
+	}
+}
+
+// dialConnect opens a tunnel to addr through the proxy at proxyAddr.
+func dialConnect(ctx context.Context, proxyAddr, addr string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", addr, addr)
+	br := bufio.NewReader(conn)
+	res, err := http.ReadResponse(br, nil)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		conn.Close()
+		return nil, fmt.Errorf("CONNECT status %d", res.StatusCode)
+	}
+	if br.Buffered() > 0 {
+		conn.Close()
+		return nil, fmt.Errorf("unexpected bytes after CONNECT response")
+	}
+	return conn, nil
+}

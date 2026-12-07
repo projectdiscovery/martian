@@ -27,6 +27,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -96,6 +97,10 @@ type Miscellaneous struct {
 	// them first. Needed for streaming responses such as server-sent events;
 	// response modifiers then see a body that is still being received.
 	StreamChunkedResponses bool
+	// Offer HTTP/2 to clients on intercepted TLS connections and pass every
+	// stream through the modifiers like an HTTP/1 request. Hosts allowed by
+	// the MITM config's HTTP/2 relay keep using the relay.
+	InterceptHTTP2 bool
 }
 
 // Proxy is an HTTP proxy with support for TLS MITM and customizable behavior.
@@ -464,14 +469,22 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 		if b[0] == 22 {
 			// Prepend the previously read data to be read again by
 			// http.ReadRequest.
-			tlsconn := tls.Server(&peekedConn{conn, io.MultiReader(bytes.NewReader(buf), conn)}, p.mitm.TLSForHost(req.Host))
+			tlsConfig := p.mitm.TLSForHost(req.Host)
+			relayH2 := slices.Contains(tlsConfig.NextProtos, "h2")
+			if p.Miscellaneous.InterceptHTTP2 && !relayH2 {
+				tlsConfig.NextProtos = append([]string{"h2"}, tlsConfig.NextProtos...)
+			}
+			tlsconn := tls.Server(&peekedConn{conn, io.MultiReader(bytes.NewReader(buf), conn)}, tlsConfig)
 
 			if err := tlsconn.Handshake(); err != nil {
 				p.mitm.HandshakeErrorCallback(req, err)
 				return err
 			}
 			if tlsconn.ConnectionState().NegotiatedProtocol == "h2" {
-				return p.mitm.H2Config().Proxy(p.closing, tlsconn, req.URL)
+				if relayH2 {
+					return p.mitm.H2Config().Proxy(p.closing, tlsconn, req.URL)
+				}
+				return p.serveH2(session, tlsconn)
 			}
 
 			var nconn net.Conn
@@ -679,14 +692,7 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 	wasChunked := false
 	streaming := p.Miscellaneous.StreamChunkedResponses && chunked(res.TransferEncoding)
 	if chunked(res.TransferEncoding) && !streaming {
-		bin, err := io.ReadAll(res.Body)
-		if err != nil && err != io.EOF {
-			log.Errorf("martian: failed to read chunked response got %v", err)
-		}
-		// switch to content length
-		res.TransferEncoding = nil
-		res.ContentLength = int64(len(bin))
-		res.Body = io.NopCloser(bytes.NewReader(bin))
+		bufferBody(res)
 		wasChunked = true
 	}
 
@@ -786,6 +792,18 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 		}
 	}
 	return closing
+}
+
+// bufferBody reads a chunked body into memory and switches the response to
+// a known length, so response modifiers see the body whole.
+func bufferBody(res *http.Response) {
+	bin, err := io.ReadAll(res.Body)
+	if err != nil && err != io.EOF {
+		log.Errorf("martian: failed to read chunked response got %v", err)
+	}
+	res.TransferEncoding = nil
+	res.ContentLength = int64(len(bin))
+	res.Body = io.NopCloser(bytes.NewReader(bin))
 }
 
 // relayUpgrade writes a 101 response and copies bytes both ways between the
