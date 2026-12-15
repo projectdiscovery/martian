@@ -483,12 +483,14 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 			if p.Miscellaneous.InterceptHTTP2 && !relayH2 {
 				tlsConfig.NextProtos = append([]string{"h2"}, tlsConfig.NextProtos...)
 			}
-			tlsconn := tls.Server(&peekedConn{conn, io.MultiReader(bytes.NewReader(buf), conn)}, tlsConfig)
+			hello := &helloRecorder{r: io.MultiReader(bytes.NewReader(buf), conn)}
+			tlsconn := tls.Server(&peekedConn{conn, hello}, tlsConfig)
 
 			if err := tlsconn.Handshake(); err != nil {
 				p.mitm.HandshakeErrorCallback(req, err)
 				return err
 			}
+			session.setClientHello(hello.hello)
 			if tlsconn.ConnectionState().NegotiatedProtocol == "h2" {
 				if relayH2 {
 					return p.mitm.H2Config().Proxy(p.closing, tlsconn, req.URL)
