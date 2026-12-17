@@ -50,7 +50,8 @@ type Session struct {
 	// parent is the connection's session when this one belongs to an
 	// HTTP/2 stream. Values are shared with it so state such as proxy
 	// authentication carries across streams.
-	parent *Session
+	parent      *Session
+	clientHello []byte
 }
 
 var (
@@ -125,6 +126,25 @@ func (s *Session) MarkInsecure() {
 	defer s.mu.Unlock()
 
 	s.secure = false
+}
+
+// ClientHello returns the raw ClientHello, as a single TLS record, that the
+// client sent when its connection was MITM'd, or nil if none was recorded.
+func (s *Session) ClientHello() []byte {
+	if s.parent != nil {
+		return s.parent.ClientHello()
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.clientHello
+}
+
+func (s *Session) setClientHello(hello []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.clientHello = hello
 }
 
 // Hijack takes control of the connection from the proxy. No further action
