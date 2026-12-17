@@ -18,7 +18,8 @@ const (
 // ClientHello, so the client's TLS fingerprint can be replayed upstream.
 type helloRecorder struct {
 	r     io.Reader
-	buf   []byte
+	asm   helloAssembler
+	read  int
 	hello []byte
 	done  bool
 }
@@ -26,10 +27,10 @@ type helloRecorder struct {
 func (h *helloRecorder) Read(p []byte) (int, error) {
 	n, err := h.r.Read(p)
 	if !h.done && n > 0 {
-		h.buf = append(h.buf, p[:n]...)
-		h.hello, h.done = clientHelloRecord(h.buf)
-		if h.done || len(h.buf) > maxClientHelloCapture {
-			h.buf, h.done = nil, true
+		h.read += n
+		h.hello, h.done = h.asm.feed(p[:n])
+		if h.done || h.read > maxClientHelloCapture {
+			h.asm, h.done = helloAssembler{}, true
 		}
 	}
 	return n, err
@@ -40,39 +41,54 @@ func (h *helloRecorder) Read(p []byte) (int, error) {
 // reports false while more records are needed, and true with a nil record
 // once the input cannot hold a usable ClientHello.
 func clientHelloRecord(b []byte) ([]byte, bool) {
-	if len(b) < recordHeaderLen {
-		return nil, false
-	}
-	version := b[1:3]
-	var msg []byte
-	for len(b) >= recordHeaderLen {
-		if b[0] != recordTypeHandshake {
+	var a helloAssembler
+	return a.feed(b)
+}
+
+// helloAssembler keeps its parse position between reads, so each record is
+// parsed once however finely the client splits the hello.
+type helloAssembler struct {
+	pending []byte // the start of a record not yet complete
+	version [2]byte
+	started bool
+	msg     []byte
+}
+
+func (a *helloAssembler) feed(b []byte) ([]byte, bool) {
+	a.pending = append(a.pending, b...)
+	for len(a.pending) >= recordHeaderLen {
+		rec := a.pending
+		if rec[0] != recordTypeHandshake {
 			return nil, true
 		}
-		n := int(binary.BigEndian.Uint16(b[3:5]))
-		if len(b) < recordHeaderLen+n {
+		if !a.started {
+			copy(a.version[:], rec[1:3])
+			a.started = true
+		}
+		n := int(binary.BigEndian.Uint16(rec[3:5]))
+		if len(rec) < recordHeaderLen+n {
 			return nil, false
 		}
-		msg = append(msg, b[recordHeaderLen:recordHeaderLen+n]...)
-		b = b[recordHeaderLen+n:]
-		if len(msg) < handshakeHeaderLen {
+		a.msg = append(a.msg, rec[recordHeaderLen:recordHeaderLen+n]...)
+		a.pending = rec[recordHeaderLen+n:]
+		if len(a.msg) < handshakeHeaderLen {
 			continue
 		}
-		if msg[0] != handshakeClientHello {
+		if a.msg[0] != handshakeClientHello {
 			return nil, true
 		}
-		size := handshakeHeaderLen + (int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3]))
+		size := handshakeHeaderLen + (int(a.msg[1])<<16 | int(a.msg[2])<<8 | int(a.msg[3]))
 		if size > maxRecordPayload {
 			return nil, true
 		}
-		if len(msg) < size {
+		if len(a.msg) < size {
 			continue
 		}
 		record := make([]byte, recordHeaderLen, recordHeaderLen+size)
 		record[0] = recordTypeHandshake
-		copy(record[1:3], version)
+		copy(record[1:3], a.version[:])
 		binary.BigEndian.PutUint16(record[3:5], uint16(size))
-		return append(record, msg[:size]...), true
+		return append(record, a.msg[:size]...), true
 	}
 	return nil, false
 }

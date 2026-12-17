@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -168,5 +169,62 @@ func TestSessionClientHelloFromParent(t *testing.T) {
 	parent.setClientHello([]byte{22})
 	if got := (&Session{parent: parent}).ClientHello(); !bytes.Equal(got, []byte{22}) {
 		t.Errorf("HTTP/2 stream ClientHello() = %x, want the connection's", got)
+	}
+}
+
+// tinyRecords splits a ClientHello of size bytes into records of one payload
+// byte each, the slowest framing crypto/tls accepts.
+func tinyRecords(size int) []byte {
+	msg := make([]byte, size)
+	msg[0] = handshakeClientHello
+	body := size - handshakeHeaderLen
+	msg[1], msg[2], msg[3] = byte(body>>16), byte(body>>8), byte(body)
+	var out []byte
+	for _, c := range msg {
+		out = append(out, recordTypeHandshake, 3, 1, 0, 1, c)
+	}
+	return out
+}
+
+// recordTiny feeds in to a recorder one record per read, as a client pacing
+// its records would.
+func recordTiny(in []byte) ([]byte, error) {
+	h := &helloRecorder{r: bytes.NewReader(in)}
+	p := make([]byte, recordHeaderLen+1)
+	for !h.done {
+		if _, err := h.Read(p); err != nil {
+			return nil, err
+		}
+	}
+	return h.hello, nil
+}
+
+func TestHelloRecorderTinyRecords(t *testing.T) {
+	const size = 40000
+	start := time.Now()
+	hello, err := recordTiny(tinyRecords(size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hello) != recordHeaderLen+size {
+		t.Fatalf("hello of %d bytes, want %d", len(hello), recordHeaderLen+size)
+	}
+	// Parsing every record once takes about a millisecond; re-parsing the
+	// buffer on each read took seconds.
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("recording %d one-byte records took %v", size, elapsed)
+	}
+}
+
+func BenchmarkHelloRecorderTinyRecords(b *testing.B) {
+	for _, size := range []int{4000, 16000, 40000} {
+		in := tinyRecords(size)
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			for b.Loop() {
+				if _, err := recordTiny(in); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

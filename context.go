@@ -129,7 +129,7 @@ func (s *Session) MarkInsecure() {
 }
 
 // ClientHello returns the raw ClientHello, as a single TLS record, that the
-// client sent when its connection was MITM'd, or nil if there was none.
+// client sent when its connection was MITM'd, or nil if none was recorded.
 func (s *Session) ClientHello() []byte {
 	if s.parent != nil {
 		return s.parent.ClientHello()
