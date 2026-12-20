@@ -343,7 +343,7 @@ func main() {
 			log.Fatal(err)
 		}
 
-		go p.Serve(tls.NewListener(tl, mc.TLS()))
+		go p.ServeTLS(tl, mc.TLS())
 	}
 
 	stack, fg := httpspec.NewStack("martian")

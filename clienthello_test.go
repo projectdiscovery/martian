@@ -164,6 +164,74 @@ func TestSessionClientHello(t *testing.T) {
 	}
 }
 
+func TestSessionClientHelloTransparentTLS(t *testing.T) {
+	t.Parallel()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(): %v", err)
+	}
+
+	p := NewProxy()
+	defer p.Close()
+
+	tr := martiantest.NewTransport()
+	tr.Func(func(req *http.Request) (*http.Response, error) {
+		return proxyutil.NewResponse(200, nil, req), nil
+	})
+	p.SetRoundTripper(tr)
+	p.SetTimeout(time.Second)
+
+	ca, priv, err := mitm.NewAuthority("martian.proxy", "Martian Authority", time.Hour)
+	if err != nil {
+		t.Fatalf("mitm.NewAuthority(): %v", err)
+	}
+	mc, err := mitm.NewConfig(ca, priv)
+	if err != nil {
+		t.Fatalf("mitm.NewConfig(): %v", err)
+	}
+
+	hellos := make(chan []byte, 1)
+	p.SetRequestModifier(RequestModifierFunc(func(req *http.Request) error {
+		hellos <- NewContext(req).Session().ClientHello()
+		return nil
+	}))
+
+	go p.ServeTLS(l, mc.TLS())
+
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	tlsconn, err := tls.Dial("tcp", l.Addr().String(), &tls.Config{ServerName: "example.com", RootCAs: roots})
+	if err != nil {
+		t.Fatalf("tls.Dial(): %v", err)
+	}
+	defer tlsconn.Close()
+
+	req, err := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest(): %v", err)
+	}
+	if err := req.Write(tlsconn); err != nil {
+		t.Fatalf("req.Write(): %v", err)
+	}
+	res, err := http.ReadResponse(bufio.NewReader(tlsconn), req)
+	if err != nil {
+		t.Fatalf("http.ReadResponse(): %v", err)
+	}
+	res.Body.Close()
+
+	hello := <-hellos
+	if len(hello) == 0 {
+		t.Fatal("ClientHello() = nil after the transparent MITM handshake")
+	}
+	if got, complete := clientHelloRecord(hello); !complete || !bytes.Equal(got, hello) {
+		t.Errorf("ClientHello() is not a single complete ClientHello record: %x", hello)
+	}
+	if !bytes.Contains(hello, []byte("example.com")) {
+		t.Error("ClientHello() does not carry the client's SNI")
+	}
+}
+
 func TestSessionClientHelloFromParent(t *testing.T) {
 	parent := &Session{}
 	parent.setClientHello([]byte{22})

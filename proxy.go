@@ -650,6 +650,9 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 
 	if tconn, ok := conn.(*tls.Conn); ok {
 		// session.MarkSecure()
+		if hc, ok := tconn.NetConn().(*helloConn); ok {
+			session.setClientHello(hc.hello.hello)
+		}
 
 		cs := tconn.ConnectionState()
 		req.TLS = &cs

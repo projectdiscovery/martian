@@ -1,8 +1,10 @@
 package martian
 
 import (
+	"crypto/tls"
 	"encoding/binary"
 	"io"
+	"net"
 )
 
 const (
@@ -34,6 +36,38 @@ func (h *helloRecorder) Read(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+// ServeTLS accepts TLS connections on l using config and serves requests
+// from them, recording each client's ClientHello on its session.
+func (p *Proxy) ServeTLS(l net.Listener, config *tls.Config) error {
+	return p.Serve(&helloListener{Listener: l, config: config})
+}
+
+// helloListener terminates TLS with config and wraps accepted connections so
+// the ClientHello recorder sees the handshake bytes.
+type helloListener struct {
+	net.Listener
+	config *tls.Config
+}
+
+func (l *helloListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	hello := &helloRecorder{r: conn}
+	return tls.Server(&helloConn{Conn: conn, hello: hello}, l.config), nil
+}
+
+// helloConn passes reads through a helloRecorder.
+type helloConn struct {
+	net.Conn
+	hello *helloRecorder
+}
+
+func (c *helloConn) Read(b []byte) (int, error) {
+	return c.hello.Read(b)
 }
 
 // clientHelloRecord reassembles the ClientHello from the leading TLS records
