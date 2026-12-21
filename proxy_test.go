@@ -937,7 +937,6 @@ func TestIntegrationTransparentMITM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("net.Listen(): got %v, want no error", err)
 	}
-	l = tls.NewListener(l, mc.TLS())
 
 	p := NewProxy()
 	defer p.Close()
@@ -956,7 +955,7 @@ func TestIntegrationTransparentMITM(t *testing.T) {
 	p.SetRequestModifier(tm)
 	p.SetResponseModifier(tm)
 
-	go p.Serve(l)
+	go p.ServeTLS(l, mc.TLS())
 
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
